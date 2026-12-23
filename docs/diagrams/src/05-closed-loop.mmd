@@ -1,0 +1,29 @@
+%%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
+flowchart LR
+  accTitle: Threskor closed loop
+  accDescr: The closed loop repeats for every build. A creator bot delivers a package, the publisher runs Threskor, the build is quarantined in the canary group and smoke tested, then released to the fleet or rolled back. Every step is written to the local fleet registry, which informs the next decision.
+  a["<b>Creator bot</b><br/>delivery package"]:::bot
+  b["<b>Publisher runs Threskor</b><br/>verify and upload"]:::app
+  c["<b>Canary quarantine</b><br/>internal group"]:::approve
+  d["<b>Smoke test</b><br/>canary device"]:::person
+  e["<b>Fleet</b><br/>internal group"]:::app
+  f["<b>Rollback</b><br/>previous stable build"]:::deny
+  r["<b>Fleet registry</b><br/>local record of every step"]:::store
+  a --> b --> c --> d
+  d -->|"pass"| e
+  d -->|"fail"| f
+  e -->|"crash reported"| f
+  b -.-> r
+  c -.-> r
+  e -.-> r
+  f -.-> r
+  r -.->|"history of stable builds"| b
+  classDef person fill:#DBEAFE,stroke:#1E3A8A,stroke-width:2px,color:#111827
+  classDef bot fill:#EDE9FE,stroke:#5B21B6,stroke-width:2px,color:#111827
+  classDef app fill:#DCFCE7,stroke:#166534,stroke-width:2px,color:#111827
+  classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
+  classDef ext fill:#FFFFFF,stroke:#4B5563,stroke-width:1.5px,stroke-dasharray:5 4,color:#111827
+  classDef approve fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
+  classDef gate fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef frame fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#111827
