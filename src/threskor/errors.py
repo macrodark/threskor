@@ -25,3 +25,13 @@ class AppleError(ThreskorError):
 
 class StateError(ThreskorError):
     exit_code = 7
+
+
+class StorageError(ThreskorError):
+    exit_code = 9
+
+
+class AssignmentRejected(ThreskorError):
+    """A bot tried to operate on an application that is not assigned to it."""
+
+    exit_code = 10

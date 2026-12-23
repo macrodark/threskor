@@ -1,13 +1,14 @@
 """Local statistics for the visual monitor, computed only from local files.
 
-Sources: the local fleet registry, the local configuration and the local activity log.
-Nothing is collected from outside, no personal data is read, and a problem in one application
-never removes the others from the result.
+Sources: the local fleet registry, the local configuration, the local activity log, the secret
+free storage status and local Xcode or mock tester summaries. Nothing is collected from outside,
+no personal data is read, and a problem in one application never removes the others from the
+result.
 """
 
 import datetime
 
-from . import activity, config as config_mod, registry
+from . import activity, config as config_mod, registry, storage_sync, testers, xcode_build
 
 SUCCESS_STATES = ("fleet",)
 FAILURE_STATES = ("failed", "canary_failed")
@@ -45,6 +46,23 @@ def _count_events(events, states):
     return sum(1 for e in events if e["state"] in states)
 
 
+def _safe_storage(bundle_id, cfg):
+    try:
+        return storage_sync.safe_app_storage(bundle_id, cfg)
+    except Exception:
+        return {
+            "bundle_id": bundle_id,
+            "mode": "mac",
+            "provider": "",
+            "fields": {},
+            "secrets_present": {},
+            "sync_state": "local_only",
+            "pending_retries": 0,
+            "last_sync_at": "",
+            "last_note": "",
+        }
+
+
 def app_summary(bundle_id, builds, cfg, events_log):
     events = _events(builds)
     states = {s: 0 for s in registry.STATES}
@@ -66,6 +84,7 @@ def app_summary(bundle_id, builds, cfg, events_log):
         if a.get("provider"):
             providers.setdefault(str(a["provider"]), 0)
     modes = sorted({"mock" if b.get("mock") else "real" for b in builds})
+    storage = _safe_storage(bundle_id, cfg)
     return {
         "bundle_id": bundle_id,
         "name": listed.get("name", "") or "",
@@ -89,6 +108,10 @@ def app_summary(bundle_id, builds, cfg, events_log):
         "inbox_packages": len(inbox_events),
         "modes": modes,
         "events": len(events),
+        "storage_mode": storage["mode"],
+        "storage_provider": storage["provider"],
+        "storage_sync_state": storage["sync_state"],
+        "storage_pending_retries": storage["pending_retries"],
     }
 
 
@@ -144,20 +167,37 @@ def overview():
             apps.append(app_summary(bid, [b for b in builds if b.get("bundle_id") == bid], cfg, log))
         except Exception as exc:
             apps.append({"bundle_id": bid, "error": "statistics unavailable: %s" % exc.__class__.__name__,
-                         "builds": 0, "states": {}, "providers": {}, "modes": []})
+                         "builds": 0, "states": {}, "providers": {}, "modes": [],
+                         "storage_mode": "mac", "storage_provider": "", "storage_sync_state": "local_only",
+                         "storage_pending_retries": 0})
     totals = {
         "applications": len(apps),
         "builds": len(builds),
         "releases": sum(a.get("releases", 0) for a in apps),
         "rollbacks": sum(a.get("rollbacks", 0) for a in apps),
         "failures": sum(a.get("failures", 0) for a in apps),
+        "pending_retries": sum(a.get("storage_pending_retries", 0) for a in apps),
     }
+    try:
+        xcode_info = xcode_build.availability()
+    except Exception:
+        xcode_info = {"available": False, "platform": "", "version": "", "reason": ""}
+    try:
+        testers_info = testers.local_mock_summary()
+    except Exception:
+        testers_info = {"groups": [], "testers_count": 0}
     return {
         "generated_at": registry.now(),
         "applications": apps,
         "totals": totals,
         "configured_applications": len(config_mod.apps(cfg)),
         "inbox_workers": cfg.get("inbox_workers", 4),
+        "xcode": {
+            "available": bool(xcode_info.get("available")),
+            "version": str(xcode_info.get("version", "")),
+            "reason": str(xcode_info.get("reason", "")),
+        },
+        "testers": testers_info,
         "problems": problems,
     }
 
@@ -191,9 +231,21 @@ def detail(bundle_id):
     transitions = {}
     for e in events:
         transitions[e["state"]] = transitions.get(e["state"], 0) + 1
+    storage = _safe_storage(bundle_id, cfg)
+    try:
+        xc_builds = xcode_build.recent_builds(bundle_id)
+    except Exception:
+        xc_builds = []
+    try:
+        app_testers = testers.local_mock_summary(bundle_id)
+    except Exception:
+        app_testers = {"groups": [], "testers_count": 0}
     return {
         "generated_at": registry.now(),
         "summary": summary,
+        "storage": storage,
+        "xcode_builds": xc_builds,
+        "testers": app_testers,
         "settings": {
             "app_id": listed.get("app_id", "") or (str(mine[-1].get("app_id", "")) if mine else ""),
             "canary_group": listed.get("canary_group", "") or cfg.get("canary_group", ""),

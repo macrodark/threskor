@@ -65,6 +65,40 @@ CATALOGS = {
         "configured": "configured",
         "not_found": "This application is not recorded.",
         "workers": "Inbox workers",
+        "storage": "Application location",
+        "storage_mode": "Location mode",
+        "storage_provider": "Server provider",
+        "storage_sync": "Server copy status",
+        "storage_retries": "Pending retries",
+        "storage_setup": "Location setup",
+        "storage_setup_title": "Choose where each application lives",
+        "storage_setup_sub": "Select Mac only, Server only or Dual. Fill provider fields manually or let the bot fill them automatically from the provider API. Secrets are saved locally and never shown.",
+        "storage_readonly_note": "Read only mode is active. Start the monitor with the allow setup option, or run threskor storage wizard in Terminal, to save changes.",
+        "step_app": "1. Choose application",
+        "step_mode": "2. Choose where the application lives",
+        "step_provider": "3. Choose your server provider",
+        "step_fields": "4. Provider fields",
+        "save_manual": "Save settings",
+        "autofill_btn": "Fill automatically from API",
+        "secret_saved": "Saved locally (hidden)",
+        "secret_missing": "Not set yet",
+        "saved_ok": "Location settings saved.",
+        "autofill_ok": "Fields filled automatically from the provider API.",
+        "autofill_none": "Connection succeeded. No empty fields needed automatic fill.",
+        "mode_mac": "Mac only",
+        "mode_server": "Server only",
+        "mode_dual": "Dual (Mac and Server)",
+        "sync_local_only": "Local on Mac",
+        "sync_synced": "Synced",
+        "sync_retry_pending": "Retry queued",
+        "sync_not_synced": "Not synced yet",
+        "sync_error": "Server error",
+        "xcode_status": "Xcode on this computer",
+        "xcode_ready": "Ready",
+        "xcode_unavailable": "Not available",
+        "xcode_builds": "Local Xcode builds",
+        "testers_title": "TestFlight groups and testers",
+        "testers_count": "Testers",
     },
     "es": {
         "title": "Monitor de Threskor",
@@ -123,6 +157,40 @@ CATALOGS = {
         "configured": "configurada",
         "not_found": "Esta aplicación no está registrada.",
         "workers": "Trabajadores del buzón",
+        "storage": "Ubicación de la aplicación",
+        "storage_mode": "Modo de ubicación",
+        "storage_provider": "Proveedor del servidor",
+        "storage_sync": "Estado de copia en servidor",
+        "storage_retries": "Reintentos pendientes",
+        "storage_setup": "Configurar ubicación",
+        "storage_setup_title": "Elige dónde vive cada aplicación",
+        "storage_setup_sub": "Elige solo Mac, solo servidor o dual. Llena los campos del proveedor a mano o deja que el bot los llene automáticamente desde la API del proveedor. Los secretos se guardan localmente y nunca se muestran.",
+        "storage_readonly_note": "El modo de solo lectura está activo. Inicia el monitor con la opción de configuración local o ejecuta threskor storage wizard en la terminal para guardar cambios.",
+        "step_app": "1. Elige la aplicación",
+        "step_mode": "2. Elige dónde vive la aplicación",
+        "step_provider": "3. Elige tu proveedor de servidor",
+        "step_fields": "4. Campos del proveedor",
+        "save_manual": "Guardar ajustes",
+        "autofill_btn": "Llenar automáticamente desde la API",
+        "secret_saved": "Guardado localmente (oculto)",
+        "secret_missing": "Sin guardar todavía",
+        "saved_ok": "Ajustes de ubicación guardados.",
+        "autofill_ok": "Campos llenados automáticamente desde la API del proveedor.",
+        "autofill_none": "Conexión verificada. No había campos vacíos por llenar.",
+        "mode_mac": "Solo Mac",
+        "mode_server": "Solo servidor",
+        "mode_dual": "Dual (Mac y servidor)",
+        "sync_local_only": "Local en Mac",
+        "sync_synced": "Sincronizado",
+        "sync_retry_pending": "Reintento en cola",
+        "sync_not_synced": "Sin sincronizar todavía",
+        "sync_error": "Error del servidor",
+        "xcode_status": "Xcode en este equipo",
+        "xcode_ready": "Disponible",
+        "xcode_unavailable": "No disponible",
+        "xcode_builds": "Compilaciones locales con Xcode",
+        "testers_title": "Grupos y testers de TestFlight",
+        "testers_count": "Testers",
     },
 }
 
@@ -131,22 +199,17 @@ STATE_LABELS = {
     "es": {
         "verified": "verificada", "uploaded": "subida", "processing": "procesando", "processed": "procesada",
         "canary": "canary", "canary_passed": "canary aprobado", "canary_failed": "canary fallido",
-        "fleet": "flota", "rolled_back": "revertida", "expired": "expirada", "failed": "fallida",
+        "fleet": "en flota", "rolled_back": "revertida", "expired": "expirada", "failed": "fallida",
     },
 }
 
 
-def choose_language(requested=None) -> str:
-    value = (requested or os.environ.get("THRESKOR_LANG") or "en").strip().lower().replace("_", "-")
-    short = value.split("-")[0]
-    return short if short in CATALOGS else "en"
+def choose_language(preferred: str | None = None) -> str:
+    raw = (preferred or os.environ.get("THRESKOR_LANG") or "en").strip().lower()
+    code = raw.split("_", 1)[0].split("-", 1)[0]
+    return code if code in CATALOGS else "en"
 
 
-def catalog(lang: str) -> dict:
-    base = dict(CATALOGS["en"])
-    base.update(CATALOGS.get(lang, {}))
-    return base
-
-
-def state_label(lang: str, state: str) -> str:
-    return STATE_LABELS.get(lang, {}).get(state) or str(state).replace("_", " ")
+def catalog(lang: str | None = None) -> dict:
+    code = choose_language(lang)
+    return {"language": code, "strings": dict(CATALOGS[code]), "states": dict(STATE_LABELS[code])}

@@ -98,6 +98,7 @@ class TestMultipleApplications(Base):
         for a in ("alpha", "beta"):
             self.drop(a, "com.example." + a)
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         by = {b["bundle_id"]: b for b in self.builds()}
         self.assertEqual(by["com.example.alpha"]["app_id"], "MOCKAPP_ALPHA")
         self.assertEqual(by["com.example.beta"]["app_id"], "MOCKAPP_BETA")
@@ -115,7 +116,8 @@ class TestMultipleApplications(Base):
         self.drop("b", "com.example.beta")
         self.drop("g", "com.example.gamma")
         os.makedirs(os.path.join(self.inbox(), "broken"))
-        r = self.run_cli("inbox", "--mock", "--workers", "4", expect=8)
+        self.run_cli("inbox", "--mock", "--workers", "4")
+        r = self.run_cli("inbox", "--approve", "--mock", "--workers", "4", expect=8)
         self.assertIn("Inbox processed: 4 package(s), 2 failed.", r.stdout)
         states = {b["bundle_id"]: b["state"] for b in self.builds()}
         self.assertEqual(states, {"com.example.alpha": "canary", "com.example.beta": "canary"})
@@ -127,6 +129,7 @@ class TestMultipleApplications(Base):
         self.drop("a", "com.example.alpha")
         self.drop("b", "com.example.beta")
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         r = self.run_cli("status", "--bundle-id", "com.example.beta")
         self.assertIn("com.example.beta", r.stdout)
         self.assertNotIn("com.example.alpha", r.stdout)
@@ -136,10 +139,12 @@ class TestMultipleApplications(Base):
         self.run_cli("apps", "add", "com.example.beta", "--canary-group", "Canary Beta", "--fleet-group", "Fleet Beta")
         self.drop("b1", "com.example.beta", "1")
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         self.run_cli("smoke", "com.example.beta", "1", "pass")
         self.run_cli("release", "com.example.beta", "1", "--mock")
         self.drop("b2", "com.example.beta", "2")
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         self.run_cli("smoke", "com.example.beta", "2", "fail")
         r = self.run_cli("rollback", "com.example.beta", "2", "--mock")
         self.assertIn("previous stable build 1 distributed again to Fleet Beta", r.stdout)
@@ -198,6 +203,8 @@ class TestConcurrentBots(Base):
         for p in procs:
             out, err = p.communicate(timeout=300)
             self.assertEqual(p.returncode, 0, msg=out + err)
+        # The packages carry no bot identity, so they wait for the owner, who approves them.
+        self.run_cli("inbox", "--approve", "--mock", "--workers", "3")
         builds = self.builds()
         keys = sorted((b["bundle_id"], b["build"]) for b in builds)
         self.assertEqual(len(keys), 8)
@@ -224,7 +231,8 @@ class TestConcurrentBots(Base):
             self.assertEqual(json.load(fh)["inbox_workers"], 2)
         self.run_cli("configure", "--inbox-workers", "0", "--non-interactive", expect=5)
         self.drop("a", "com.example.alpha")
-        r = self.run_cli("inbox", "--mock", "--workers", "1")
+        self.run_cli("inbox", "--mock", "--workers", "1")
+        r = self.run_cli("inbox", "--approve", "--mock", "--workers", "1")
         self.assertIn("workers used: 1", r.stdout)
 
 
@@ -270,6 +278,7 @@ class TestMonitor(Base):
         self.drop("a1", "com.example.alpha", "1", provider="claude")
         self.drop("b1", "com.example.beta", "1", provider="gemini")
         self.run_cli("inbox", "--mock", "--workers", "2")
+        self.run_cli("inbox", "--approve", "--mock", "--workers", "2")
         self.run_cli("smoke", "com.example.alpha", "1", "pass")
         self.run_cli("release", "com.example.alpha", "1", "--mock")
         self.run_cli("smoke", "com.example.beta", "1", "fail")
@@ -296,6 +305,7 @@ class TestMonitor(Base):
         # Real time: a new build appears without restarting the monitor.
         self.drop("a2", "com.example.alpha", "2")
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         data = json.loads(self.get(port, "/api/overview")[2])
         apps = {a["bundle_id"]: a for a in data["applications"]}
         self.assertEqual(apps["com.example.alpha"]["builds"], 2)
@@ -371,12 +381,13 @@ class TestContractAndMigrations(Base):
 
     def test_contract_is_versioned_and_supports_previous_contract(self):
         info = contract.ThreskorContract(self.home).info()
-        self.assertEqual(info["contract_version"], "1.1")
+        self.assertEqual(info["contract_version"], "1.3")
         self.assertIn("1.0", info["supported_contract_versions"])
+        self.assertIn("1.1", info["supported_contract_versions"])
         self.assertTrue(contract.supports("1.0"))
         self.assertFalse(contract.supports("2.0"))
         r = self.run_cli("contract", "--json")
-        self.assertEqual(json.loads(r.stdout)["contract_version"], "1.1")
+        self.assertEqual(json.loads(r.stdout)["contract_version"], "1.3")
 
     def test_update_keeps_pending_work_and_previous_contract_callers_working(self):
         old_cli = self.extract_previous()
@@ -409,7 +420,7 @@ class TestContractAndMigrations(Base):
         self.assertIn("Registry schema: 2", r.stdout)
         with open(os.path.join(self.home, "config.json")) as fh:
             new_cfg = json.load(fh)
-        self.assertEqual(new_cfg["schema"], 2)
+        self.assertEqual(new_cfg["schema"], migrations.CONFIG_SCHEMA)
         self.assertEqual(new_cfg["app_id"], "MOCKAPP1")
         for k, v in old_cfg.items():
             self.assertEqual(new_cfg[k], v)
@@ -425,6 +436,7 @@ class TestContractAndMigrations(Base):
         self.run_cli("rollback", "com.example.demo", "1", "--mock")
         # Pending inbox packages of the previous contract are processed.
         self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--approve", "--mock")
         states = {b["build"]: b["state"] for b in self.builds()}
         self.assertEqual(states["1"], "rolled_back")
         self.assertEqual(states["2"], "fleet")

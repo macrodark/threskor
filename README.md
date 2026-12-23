@@ -299,39 +299,81 @@ The commercial license would work as a simple agreement: the business asks Macro
 
 ## License
 
-Threskor is free to use for noncommercial purposes under the PolyForm Noncommercial License 1.0.0. See [`LICENSE`](LICENSE). You may use it for free, but you may not sell or resell Threskor or offer it as a paid service. Commercial use requires royalties under a commercial license from Macrodark, as described above. The source code is public and auditable, but Threskor is not open source, because the license restricts commercial use.
 
-## Privacy
+## Application location modes (Mac, Server, Dual)
 
-One hundred percent user privacy, zero percent data collection. Threskor keeps its configuration, registry and license log in `~/.threskor` on your Mac. It sends nothing to Macrodark. The only network calls are the ones you direct to App Store Connect with your own key. To confirm this, read `src/threskor/transport.py` and the privacy tests in `tests/test_threskor.py`.
+Each configured application can live in one of three modes:
 
-## Tested and not tested
+1. `mac` (default): the application lives only on your Mac inside the local Threskor folder. Zero external storage calls are made.
+2. `server`: the application lives only on your chosen storage server. Packages are pulled from the server when processed, archived back to the server, and no permanent local copy is kept on the Mac.
+3. `dual`: the application lives on your Mac as the primary copy and replicates to your server after each delivery. If the server fails, local work on the Mac continues and the pending copy is queued for automatic retry.
 
-Tested on Linux and macOS (Apple Silicon) in isolated Python 3.15.3 virtual environments, in test mode with the local mock backend: the installer and uninstaller, the inbox triggered by bot packages, package verification, Apple code signature verification with codesign on macOS, token signing checked with openssl, file permissions, host restrictions, internal manual group checks, license verification, the full cycle from delivery to canary, release and rollback, and the absence of network calls in test mode.
+Supported customer storage providers:
 
-Not tested: any live call to App Store Connect. The live upload follows the build upload endpoints of the App Store Connect API, but it must be confirmed with a real account by its owner before relying on it.
+1. Cloudflare R2 (`cloudflare`): Account ID, Access Key ID, Secret Access Key, Bucket name.
+2. Vercel Blob (`vercel`): `BLOB_READ_WRITE_TOKEN` and optional Store ID.
+3. Amazon S3 (`amazon_s3`): Access Key ID, Secret Access Key, Region, Bucket name, optional Session token.
+4. Google Cloud Storage (`google_cloud_storage`): Service account JSON path and Bucket name. Uses the system `/usr/bin/openssl` binary to sign RS256 OAuth2 tokens, the same declared system binary used for ES256 tokens.
+5. Azure Blob Storage (`azure_blob`): Storage account name, Account key, Container name.
+6. Backblaze B2 (`backblaze_b2`): Application Key ID, Application Key, S3 Endpoint URL, Bucket name.
+7. DigitalOcean Spaces (`digitalocean_spaces`): Access Key, Secret Key, Region, Bucket name.
+8. Wasabi (`wasabi`): Access Key, Secret Key, Region, Bucket name.
 
-## Uninstall
+Secrets are stored only in `~/.threskor/secrets.json` with owner only permissions (`0600`). They are never written to `config.json`, never printed, and never shown in the visual monitor.
+
+Both manual fill and automatic API fill are supported:
 
 ```bash
-bash scripts/uninstall.sh
+threskor storage wizard com.example.app
+threskor storage providers
+threskor storage set com.example.app --mode dual --provider cloudflare --field account_id=YOUR_ID --secret access_key_id=YOUR_KEY --secret secret_access_key=YOUR_SECRET
+threskor storage autofill com.example.app
+threskor storage show --bundle-id com.example.app
+threskor storage sync
+threskor storage retry
 ```
 
-This removes the program and keeps your local data. Add `--purge` to remove the local data folder too.
+To configure location modes visually on your own computer, start the local monitor with local setup enabled:
 
-## Repository layout
+```bash
+threskor monitor --allow-setup
+```
 
-| Path | Contents |
-|---|---|
-| `bin/threskor` | Command line launcher |
-| `src/threskor/` | Complete source code |
-| `scripts/` | Installer and uninstaller for macOS |
-| `tests/` | Tests, run with `python3 -m unittest discover -s tests` |
-| `docs/diagrams/` | Diagrams and their Mermaid sources |
-| `assets/` | Product logo (`threskor`), social image, and the `macrodark` brand logo |
-| `LICENSE` | PolyForm Noncommercial License 1.0.0 |
-| `NOTICE` | Copyright and trademark notice |
+The monitor listens only on loopback (`127.0.0.1`) and protects setup actions with a session CSRF token and same origin checks. Without `--allow-setup`, the monitor stays strictly read only.
 
-<p align="center">
-  <img src="assets/logo.jpg" width="200" alt="macrodark brand logo">
-</p>
+## Local Xcode build and signing on macOS
+
+On a Mac with Xcode installed, Threskor can archive a project or workspace, export a signed ipa, assemble a verified delivery package, and optionally deliver it:
+
+```bash
+threskor build --check
+threskor build /path/to/App.xcodeproj --scheme MyApp --deliver
+```
+
+On Linux or on a computer without Xcode, Threskor reports honestly that Xcode build tools are not available.
+
+## TestFlight testers and groups
+
+Manage TestFlight beta testers and groups through App Store Connect (or locally with `--mock`):
+
+```bash
+threskor testers groups --bundle-id com.example.app --mock
+threskor testers add qa@example.com --first-name Ada --last-name Lovelace --group Canary --bundle-id com.example.app --mock
+threskor testers list --group Canary --bundle-id com.example.app --mock
+threskor testers assign qa@example.com Fleet --bundle-id com.example.app --mock
+threskor testers remove qa@example.com --group Canary --bundle-id com.example.app --mock
+```
+
+## Bot APIs, tokens, assignments and settings
+
+Threskor can be operated by bots through two API levels, both on 127.0.0.1 only. The general bot API, started with `threskor api serve`, creates projects and manages assignments and tokens. Each project has a sub API on its own port, which is the exclusive channel of the bot assigned to that application.
+
+The owner creates and revokes bot tokens with `threskor tokens` or from the settings page. The token is shown once. A bot uses its token in `THRESKOR_BOT_TOKEN`, or as a bearer token.
+
+One application is held by at most one bot. The owner assigns, reassigns and releases applications with `threskor assign` or from settings. A bot that is not assigned to an application cannot read or change it, and the refusal uses exit code 10. The owner always keeps access from the terminal, settings and the monitor.
+
+The settings page is at `/settings` when the monitor runs with `threskor monitor --allow-setup`. It covers App Store Connect, applications, general values, license, language, location and providers, Xcode per application, diagnostics, assignments, bot tokens and the switch for real TestFlight uploads. Secrets are never shown, only whether they are present.
+
+Inbox packages without a bot identity wait in the `held` folder for the owner, who lists them with `threskor inbox --held` and approves them with `threskor inbox --approve`.
+
+`threskor appstore-prepare` prepares a fleet build for the App Store. Threskor never submits an app for App Store review.

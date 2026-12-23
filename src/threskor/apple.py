@@ -159,3 +159,75 @@ class AppleClient:
         self.call("PATCH", "/v1/builds/%s" % quote(build_id), {
             "data": {"type": "builds", "id": build_id, "attributes": {"expired": True}}
         })
+
+    def list_testers(self, app_id: str, group_id: str | None = None) -> list:
+        if group_id:
+            path = "/v1/betaGroups/%s/betaTesters?limit=200" % quote(group_id)
+        else:
+            path = "/v1/betaTesters?filter[apps]=%s&limit=200" % quote(app_id)
+        data = self.call("GET", path)
+        out = []
+        for item in data.get("data", []):
+            attrs = item.get("attributes", {})
+            out.append({
+                "id": item["id"],
+                "email": attrs.get("email", ""),
+                "first_name": attrs.get("firstName", "") or "",
+                "last_name": attrs.get("lastName", "") or "",
+            })
+        return out
+
+    def _find_tester_by_email(self, email: str) -> dict | None:
+        data = self.call("GET", "/v1/betaTesters?filter[email]=%s&limit=10" % quote(email))
+        for item in data.get("data", []):
+            attrs = item.get("attributes", {})
+            if (attrs.get("email") or "").lower() == email.lower():
+                return {
+                    "id": item["id"],
+                    "email": attrs.get("email", ""),
+                    "first_name": attrs.get("firstName", "") or "",
+                    "last_name": attrs.get("lastName", "") or "",
+                }
+        return None
+
+    def add_tester(self, email: str, first_name: str = "", last_name: str = "", group_id: str | None = None) -> dict:
+        attrs = {"email": email}
+        if first_name:
+            attrs["firstName"] = first_name
+        if last_name:
+            attrs["lastName"] = last_name
+        body: dict = {"data": {"type": "betaTesters", "attributes": attrs}}
+        if group_id:
+            body["data"]["relationships"] = {
+                "betaGroups": {"data": [{"type": "betaGroups", "id": group_id}]}
+            }
+        created = self.call("POST", "/v1/betaTesters", body)
+        item = created.get("data", {})
+        a = item.get("attributes", {})
+        return {
+            "id": item.get("id", ""),
+            "email": a.get("email", email),
+            "first_name": a.get("firstName", first_name) or "",
+            "last_name": a.get("lastName", last_name) or "",
+        }
+
+    def assign_tester_to_group(self, email: str, group_id: str) -> dict:
+        tester = self._find_tester_by_email(email)
+        if not tester:
+            raise AppleError("Tester %s was not found in App Store Connect." % email)
+        self.call("POST", "/v1/betaGroups/%s/relationships/betaTesters" % quote(group_id), {
+            "data": [{"type": "betaTesters", "id": tester["id"]}]
+        })
+        return tester
+
+    def remove_tester(self, email: str, group_id: str | None = None) -> dict:
+        tester = self._find_tester_by_email(email)
+        if not tester:
+            raise AppleError("Tester %s was not found in App Store Connect." % email)
+        if group_id:
+            self.call("DELETE", "/v1/betaGroups/%s/relationships/betaTesters" % quote(group_id), {
+                "data": [{"type": "betaTesters", "id": tester["id"]}]
+            })
+        else:
+            self.call("DELETE", "/v1/betaTesters/%s" % quote(tester["id"]))
+        return tester

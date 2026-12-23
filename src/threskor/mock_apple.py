@@ -147,3 +147,90 @@ class MockAppleClient:
             for g in data["groups"].values():
                 g["builds"] = [b for b in g["builds"] if b != build_id]
             self._save(data)
+
+    def list_testers(self, app_id: str, group_id: str | None = None) -> list:
+        data = self._load()
+        testers = data.get("testers", {}) if isinstance(data.get("testers"), dict) else {}
+        valid_groups = {
+            gid for gid, g in data.get("groups", {}).items()
+            if g.get("app") == app_id and (group_id is None or gid == group_id)
+        }
+        out = []
+        for tid, t in testers.items():
+            tgroups = t.get("groups", [])
+            if group_id is not None:
+                if group_id not in tgroups:
+                    continue
+            elif valid_groups and tgroups and not any(gid in valid_groups for gid in tgroups):
+                continue
+            out.append({
+                "id": tid,
+                "email": t.get("email", ""),
+                "first_name": t.get("first_name", ""),
+                "last_name": t.get("last_name", ""),
+                "groups": [data["groups"][gid]["name"] for gid in tgroups if gid in data["groups"]],
+            })
+        return sorted(out, key=lambda x: x["email"])
+
+    def add_tester(self, email: str, first_name: str = "", last_name: str = "", group_id: str | None = None) -> dict:
+        with self._locked():
+            data = self._load()
+            testers = data.setdefault("testers", {})
+            if group_id:
+                self._group(data, group_id)
+            existing_id = None
+            for tid, t in testers.items():
+                if (t.get("email") or "").lower() == email.lower():
+                    existing_id = tid
+                    break
+            if existing_id is None:
+                existing_id = "MOCKTESTER%d" % (len(testers) + 1)
+                testers[existing_id] = {
+                    "email": email.lower(),
+                    "first_name": first_name or "",
+                    "last_name": last_name or "",
+                    "groups": [],
+                }
+            else:
+                if first_name:
+                    testers[existing_id]["first_name"] = first_name
+                if last_name:
+                    testers[existing_id]["last_name"] = last_name
+            if group_id and group_id not in testers[existing_id]["groups"]:
+                testers[existing_id]["groups"].append(group_id)
+            self._save(data)
+            t = testers[existing_id]
+            return {"id": existing_id, "email": t["email"], "first_name": t["first_name"], "last_name": t["last_name"]}
+
+    def assign_tester_to_group(self, email: str, group_id: str) -> dict:
+        with self._locked():
+            data = self._load()
+            self._group(data, group_id)
+            testers = data.setdefault("testers", {})
+            for tid, t in testers.items():
+                if (t.get("email") or "").lower() == email.lower():
+                    if group_id not in t.setdefault("groups", []):
+                        t["groups"].append(group_id)
+                    self._save(data)
+                    return {"id": tid, "email": t["email"], "first_name": t.get("first_name", ""), "last_name": t.get("last_name", "")}
+            raise AppleError("Tester %s was not found in the local mock backend." % email)
+
+    def remove_tester(self, email: str, group_id: str | None = None) -> dict:
+        with self._locked():
+            data = self._load()
+            testers = data.setdefault("testers", {})
+            target_id = None
+            for tid, t in testers.items():
+                if (t.get("email") or "").lower() == email.lower():
+                    target_id = tid
+                    break
+            if target_id is None:
+                raise AppleError("Tester %s was not found in the local mock backend." % email)
+            t = testers[target_id]
+            if group_id:
+                self._group(data, group_id)
+                t["groups"] = [g for g in t.get("groups", []) if g != group_id]
+            else:
+                testers.pop(target_id, None)
+            self._save(data)
+            return {"id": target_id, "email": t["email"], "first_name": t.get("first_name", ""), "last_name": t.get("last_name", "")}

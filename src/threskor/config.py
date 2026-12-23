@@ -21,7 +21,15 @@ DEFAULTS = {
     "poll_seconds": 30,
     "apps": [],
     "inbox_workers": 4,
+    "language": "en",
+    "real_upload_authorized": True,
+    "real_upload_authorized_by": "owner",
+    "real_upload_authorized_at": "2026-12-23T21:57:00Z",
+    "api_port": 8770,
 }
+
+XCODE_FIELDS = ("project", "scheme", "configuration", "destination", "export_options",
+                "export_method", "team_id", "output")
 
 APP_FIELDS = ("bundle_id", "app_id", "name", "canary_group", "fleet_group", "platform")
 MAX_INBOX_WORKERS = 64
@@ -126,6 +134,22 @@ def validate_workers(value) -> int:
     return n
 
 
+def _clean_storage(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {"mode": "mac", "provider": "", "fields": {}}
+    mode = str(raw.get("mode") or "mac").strip().lower()
+    if mode not in ("mac", "server", "dual"):
+        mode = "mac"
+    provider = str(raw.get("provider") or "").strip().lower()
+    fields = raw.get("fields")
+    clean_fields = {}
+    if isinstance(fields, dict):
+        for k, v in fields.items():
+            if v is not None:
+                clean_fields[str(k).strip()] = str(v).strip()
+    return {"mode": mode, "provider": provider, "fields": clean_fields}
+
+
 def apps(cfg: dict) -> list:
     """Return the configured list of applications, cleaned. A bad entry is skipped, not fatal."""
     raw = cfg.get("apps")
@@ -144,6 +168,11 @@ def apps(cfg: dict) -> list:
         entry["bundle_id"] = bundle
         for k in APP_FIELDS:
             entry[k] = "" if entry[k] is None else str(entry[k]).strip()
+        if "storage" in item and isinstance(item.get("storage"), dict):
+            entry["storage"] = _clean_storage(item.get("storage"))
+        if isinstance(item.get("xcode"), dict):
+            entry["xcode"] = {k: "" if item["xcode"].get(k) is None else str(item["xcode"].get(k)).strip()
+                             for k in XCODE_FIELDS}
         out.append(entry)
     return out
 

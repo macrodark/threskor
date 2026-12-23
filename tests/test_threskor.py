@@ -438,7 +438,8 @@ class TestInbox(Base):
             fh.write(b"tampered")
         make_package(os.path.join(inbox, "c-good"), build="9")
         make_package(os.path.join(inbox, "d-writing.partial"), build="10")
-        r = self.run_cli("inbox", "--mock", expect=8)
+        self.run_cli("inbox", "--mock")
+        r = self.run_cli("inbox", "--approve", "--mock", expect=8)
         self.assertIn("3 package(s), 1 failed", r.stdout)
         self.assertTrue(os.path.isdir(os.path.join(self.home, "done", "a-good")))
         self.assertTrue(os.path.isdir(os.path.join(self.home, "done", "c-good")))
@@ -447,8 +448,11 @@ class TestInbox(Base):
         r = self.run_cli("status")
         self.assertIn("build 7  state canary", r.stdout)
         self.assertIn("build 9  state canary", r.stdout)
+        self.run_cli("inbox", "--mock")
         r = self.run_cli("inbox", "--mock")
         self.assertIn("empty", r.stdout)
+        r = self.run_cli("inbox", "--approve", "--mock")
+        self.assertIn("No packages are waiting", r.stdout)
 
 
 class TestDependencies(unittest.TestCase):
@@ -456,7 +460,7 @@ class TestDependencies(unittest.TestCase):
         "argparse", "base64", "datetime", "getpass", "hashlib", "json", "os", "plistlib",
         "shutil", "subprocess", "ast", "sys", "time", "urllib", "zipfile", "socket", "tempfile", "unittest",
         "contextlib", "threading", "concurrent", "fcntl", "errno", "msvcrt", "fnmatch", "html",
-        "http", "io", "copy", "contextvars", "tarfile", "test_threskor",
+        "http", "io", "copy", "contextvars", "tarfile", "test_threskor", "hmac", "secrets", "xml", "re", "email", "stat",
     }
 
     def test_only_standard_library_imports(self):

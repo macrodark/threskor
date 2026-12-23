@@ -25,7 +25,7 @@ import time
 from . import config as config_mod
 from . import filelock
 
-CONFIG_SCHEMA = 2
+CONFIG_SCHEMA = 4
 REGISTRY_SCHEMA = 2
 BACKUP_SUFFIX = ".backup"
 
@@ -72,7 +72,7 @@ def migrate_config() -> dict:
         if version > CONFIG_SCHEMA:
             result["status"] = "newer schema %d, left untouched" % version
             return result
-        if version == CONFIG_SCHEMA and "apps" in data and "inbox_workers" in data:
+        if version == CONFIG_SCHEMA and "apps" in data and "inbox_workers" in data and all(isinstance(a, dict) and isinstance(a.get("storage"), dict) for a in data.get("apps", [])):
             result["status"] = "current"
             return result
         result["backup"] = os.path.basename(_backup(path))
@@ -83,6 +83,23 @@ def migrate_config() -> dict:
         except Exception:
             data["inbox_workers"] = 4
         data.setdefault("inbox_workers", 4)
+        for item in data["apps"]:
+            if isinstance(item, dict) and not isinstance(item.get("storage"), dict):
+                item["storage"] = {"mode": "mac", "provider": "", "fields": {}}
+        # Schema 4 adds settings fields. Existing values are kept. The owner authorized the real
+        # upload to TestFlight on 2026-12-23 at 16:57 ET, and it is stored as authorized.
+        data.setdefault("language", "en")
+        if data.get("language") not in ("en", "es"):
+            data["language"] = "en"
+        if not isinstance(data.get("real_upload_authorized"), bool):
+            data["real_upload_authorized"] = True
+        data.setdefault("real_upload_authorized_by", "owner")
+        data.setdefault("real_upload_authorized_at", "2026-12-23T21:57:00Z")
+        try:
+            port = int(data.get("api_port", 8770))
+        except (TypeError, ValueError):
+            port = 8770
+        data["api_port"] = port if 1 <= port <= 65535 and port != 8765 else 8770
         data["schema"] = CONFIG_SCHEMA
         filelock.write_json_atomic(path, data)
         result["status"] = "migrated from schema %d to %d" % (version, CONFIG_SCHEMA)

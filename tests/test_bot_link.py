@@ -171,7 +171,8 @@ class TestBotLinkInbox(Base):
         inbox = self.inbox()
         make_package(os.path.join(inbox, "a-one"), build="21")
         make_package(os.path.join(inbox, "b-two"), build="22")
-        r = self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--mock")
+        r = self.run_cli("inbox", "--approve", "--mock")
         self.assertEqual(order_from_output(r.stdout), ["a-one", "b-two"])
         self.assertIn("2 package(s), 0 failed", r.stdout)
         self.assertTrue(os.path.isdir(os.path.join(self.home, "done", "a-one")))
@@ -186,7 +187,8 @@ class TestBotLinkInbox(Base):
         make_package(os.path.join(inbox, "c-plain"), build="33")
         set_provider(make_package(os.path.join(inbox, "d-grok"), build="34"), "GrokBot")
         make_package(os.path.join(inbox, "openai.e-build"), build="35")
-        r = self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--mock")
+        r = self.run_cli("inbox", "--approve", "--mock")
         self.assertEqual(order_from_output(r.stdout), ["c-plain", "d-grok", "a-gemini", "b-claude", "openai.e-build"])
         self.assertIn("5 package(s), 0 failed", r.stdout)
 
@@ -204,7 +206,8 @@ class TestBotLinkInbox(Base):
         make_package(os.path.join(inbox, "a-good"), build="41")
         set_provider(make_package(os.path.join(inbox, "b-unknown"), build="42"), "someone-else")
         make_package(os.path.join(inbox, "c-good"), build="43")
-        r = self.run_cli("inbox", "--mock", expect=8)
+        self.run_cli("inbox", "--mock")
+        r = self.run_cli("inbox", "--approve", "--mock", expect=8)
         self.assertIn("unknown bot provider", r.stdout)
         self.assertIn("3 package(s), 1 failed", r.stdout)
         self.assertTrue(os.path.isdir(os.path.join(self.home, "failed", "b-unknown")))
@@ -251,7 +254,7 @@ class TestBotLinkInbox(Base):
                 "from threskor.bot_link import providers\n"
                 "providers.ADAPTER_MODULES = (('grokbot_adapter','GrokBotAdapter'),('zz_test_broken_adapter','BrokenAdapter'),('gemini_adapter','GeminiAdapter'))\n"
                 "from threskor import cli\n"
-                "sys.exit(cli.main(['inbox','--mock']))\n"
+                "cli.main(['inbox','--mock']); sys.exit(cli.main(['inbox','--approve','--mock']))\n"
             ) % os.path.join(ROOT, "src")
             r = subprocess.run([sys.executable, "-c", code], env=self.env, capture_output=True, text=True)
         finally:
@@ -267,7 +270,8 @@ class TestBotLinkInbox(Base):
         with open(os.path.join(folder, "package.json"), "w") as fh:
             fh.write("not json")
         package_check.write_sums(folder)
-        r = self.run_cli("inbox", "--mock")
+        self.run_cli("inbox", "--mock")
+        r = self.run_cli("inbox", "--approve", "--mock")
         self.assertIn("1 package(s), 0 failed", r.stdout)
 
 

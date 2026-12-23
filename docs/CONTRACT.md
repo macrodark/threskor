@@ -7,9 +7,9 @@ Threskor is a versioned dependency for the bots and applications that work on to
 | Item | Version |
 |---|---|
 | Program version | 0.1.0 |
-| Contract version | 1.1 |
-| Supported contract versions | 1.0 and 1.1 |
-| Configuration schema | 2, reads schema 1 and schema 2 |
+| Contract version | 1.3 |
+| Supported contract versions | 1.0, 1.1, 1.2 and 1.3 |
+| Configuration schema | 4, reads schema 1, schema 2, schema 3 and schema 4 |
 | Registry schema | 2, reads schema 1 and schema 2 |
 | Activity log format | 1 |
 
@@ -67,3 +67,29 @@ Every command except `version` and `privacy` runs the migrations first, and the 
 ## Safe updates
 
 The installer copies the new program to a staging folder first and then swaps it in with renames. The previous program files are kept in the folder next to the installation with the suffix `.previous`, so the program can be rolled back. The local data folder is never removed by an update. Pending inbox packages, registry entries and configuration stay in place, and pending builds continue their cycle after the update.
+
+
+## Contract version 1.2 (additive)
+
+Contract 1.2 keeps full backward compatibility with contract 1.0 and contract 1.1 callers and adds:
+
+1. Per application storage modes (`mac`, `server`, `dual`) in `config.json` schema 3, defaulting existing applications to `mac`.
+2. Eight customer storage providers (`cloudflare`, `vercel`, `amazon_s3`, `google_cloud_storage`, `azure_blob`, `backblaze_b2`, `digitalocean_spaces`, `wasabi`) using only the Python standard library, plus the declared system `/usr/bin/openssl` binary for Google Cloud Storage RS256 OAuth2 tokens.
+3. Owner only local secret storage in `~/.threskor/secrets.json` (`0600`), retry queue in `~/.threskor/storage_queue.json` (`0600`), and status in `~/.threskor/storage_status.json` (`0600`).
+4. Exit code `9` for storage errors. Existing exit codes `0`, `1`, `3`, `4`, `5`, `6`, `7`, and `8` are unchanged.
+5. Local Xcode build and packaging command (`threskor build`) and TestFlight tester and group commands (`threskor testers`).
+
+## Contract version 1.3 (additive)
+
+Contract 1.3 keeps full backward compatibility with contract 1.0, 1.1 and 1.2 callers and adds:
+
+1. Bot tokens. The owner creates one token per bot with `threskor tokens create` or from the settings page. Only a salted hash is stored in `bot_tokens.json` with permissions 0600, and the token is shown once. A bot presents its token in the environment variable `THRESKOR_BOT_TOKEN`, as a bearer token to the APIs, or in a `bot.token` file inside an inbox package.
+2. Assignments with the lock of one bot per application, stored in `app_locks.json` with permissions 0600. A bot can read or change an application only while it holds that application. The check and the operation run under the local file lock. A refusal returns exit code 10 and the code `APP_LOCKED_FOR_OTHER_BOT`, with a message in English and Spanish, stops only that operation, and is recorded in `lock_rejections.jsonl` without secrets. The terminal, settings and the monitor without a bot identity are the owner and keep full access.
+3. The general bot API on 127.0.0.1 and its own port, 8770 by default, started with `threskor api serve`. It creates projects, takes and releases applications, and lists the projects of the bot.
+4. One sub API per project, on its own loopback port from 8800 to 8999, never 8765. It starts when a bot takes the application and stops when the application is released or reassigned. It never returns App Store Connect keys and only says whether they are present.
+5. Every take, pickup or reassignment issues a new project token and revokes the previous project tokens of that application in the same atomic step.
+6. The functionality field of each project, in `projects/<bundle id>/functionality.json`, with a structured part and a plain text part, without secrets, readable only by the assigned bot or the owner.
+7. Inbox packages without an authenticated bot identity are not delivered on their own. They move to the `held` folder, are not lost, and the owner approves them with `threskor inbox --approve` or from settings. `threskor inbox --held` lists them.
+8. The owner settings page at `/settings` of the monitor started with `monitor --allow-setup`, with the same protection as the setup panel. Configuration schema 4 adds the saved language, the owner switch for real TestFlight uploads and the general API port.
+9. `threskor appstore-prepare` prepares a fleet build for the App Store and never submits it for review.
+10. Exit code 10 for a refusal by the assignment lock.

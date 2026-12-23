@@ -1,27 +1,33 @@
-"""HTTP transport used only for calls the user directs to App Store Connect.
+"""HTTP transport used for calls the user directs to App Store Connect or to their own
+configured storage provider.
 
 Allowed destinations:
 1. The App Store Connect API host, api.appstoreconnect.apple.com, over HTTPS, with the user's token.
 2. Upload addresses on Apple domains returned by App Store Connect in its own upload operations, over HTTPS.
+3. Official HTTPS hosts of the customer's own configured storage provider (only when the
+   application uses server or dual mode).
 
 No other host is contacted. There is no telemetry, no analytics and no reporting.
 """
 
 import json
+import os
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-from .errors import AppleError
+from . import storage_catalog
+from .errors import AppleError, StorageError
 
 API_HOST = "api.appstoreconnect.apple.com"
 API_BASE = "https://" + API_HOST
 UPLOAD_HOST_SUFFIX = ".apple.com"
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise AppleError("Unexpected redirect from App Store Connect was refused.")
+        raise AppleError("Unexpected redirect from remote server was refused.")
 
 
 _opener = urllib.request.build_opener(NoRedirect)
@@ -52,6 +58,33 @@ def _check_url(url: str, api_call: bool) -> None:
     else:
         if not _is_apple_upload_host(host):
             raise AppleError("Build uploads may only go to Apple hosts over HTTPS.")
+
+
+def _check_provider_url(provider: str, url: str, allow_loopback: bool = False) -> None:
+    prov = (provider or "").strip().lower()
+    rules = storage_catalog.PROVIDER_HOST_RULES.get(prov)
+    if not rules:
+        raise StorageError("Unknown storage provider: %s" % provider)
+    if not url or any(ch.isspace() for ch in url):
+        raise StorageError("The storage provider address is not valid.")
+    parts = urlparse(url)
+    if parts.username is not None or parts.password is not None:
+        raise StorageError("Credentials inside the storage request address are not allowed.")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise StorageError("The storage provider address has no host.")
+    loopback_env = os.environ.get("THRESKOR_ALLOW_LOOPBACK_STORAGE") == "1"
+    if (allow_loopback or loopback_env) and host in LOOPBACK_HOSTS and parts.scheme in ("http", "https"):
+        return
+    if parts.scheme != "https":
+        raise StorageError("Only HTTPS connections are allowed for storage provider %s." % prov)
+    for rule in rules:
+        if rule.startswith("."):
+            if host.endswith(rule) and len(host) > len(rule):
+                return
+        elif host == rule:
+            return
+    raise StorageError("Host %s is not allowed for storage provider %s." % (host, prov))
 
 
 def api_request(method: str, path: str, token: str, body: dict | None = None) -> dict:
@@ -94,3 +127,39 @@ def put_part(url: str, method: str, headers: list, chunk: bytes) -> None:
         raise AppleError("Uploading a part of the build failed with HTTP %d." % exc.code)
     except urllib.error.URLError as exc:
         raise AppleError("Uploading a part of the build failed: %s" % exc.reason)
+
+
+def provider_request(
+    provider: str,
+    method: str,
+    url: str,
+    headers: dict | None = None,
+    body: bytes | None = None,
+    timeout: int = 60,
+    allow_loopback: bool = False,
+) -> tuple:
+    """Perform one HTTP call to the customer's configured storage provider.
+
+    Returns (status_code, response_headers_dict, raw_bytes).
+    Raises StorageError on network, redirect or HTTP failure.
+    """
+    _check_provider_url(provider, url, allow_loopback=allow_loopback)
+    req = urllib.request.Request(url, data=body, method=method.upper())
+    for k, v in (headers or {}).items():
+        if k and v is not None:
+            req.add_header(str(k), str(v))
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            return int(resp.status), resp_headers, raw
+    except AppleError as exc:
+        raise StorageError(str(exc))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            detail = ""
+        raise StorageError("Storage provider %s answered HTTP %d. %s" % (provider, exc.code, detail))
+    except urllib.error.URLError as exc:
+        raise StorageError("Could not reach storage provider %s: %s" % (provider, exc.reason))
