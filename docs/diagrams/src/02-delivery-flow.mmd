@@ -1,0 +1,34 @@
+%%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
+flowchart TD
+  accTitle: Threskor delivery flow
+  accDescr: The creator bot prepares the package. The publisher runs deliver. Threskor verifies the checksums, checks the license, uploads through the App Store Connect API, waits for processing, and assigns the build to the internal canary group. After the smoke test on the canary device, a pass releases the build to the fleet group and a failure starts the rollback.
+  a["<b>1. Creator bot prepares the package</b><br/>signed ipa and SHA256SUMS"]:::bot
+  b["<b>2. Package handed to the publisher</b><br/>the bot uploads nothing"]:::person
+  c["<b>3. Publisher runs threskor deliver</b>"]:::person
+  g1{"<b>Checksums match?</b>"}:::gate
+  g2{"<b>License allows this use?</b>"}:::gate
+  e["<b>4. Upload through the App Store Connect API</b><br/>signed with the user's own key"]:::app
+  f["<b>5. Wait for processing</b><br/>usually 10 to 30 minutes"]:::app
+  h["<b>6. Assign to the internal canary group</b><br/>quarantine"]:::app
+  i["<b>7. Smoke test on the canary device</b><br/>installed on the canary device"]:::person
+  g3{"<b>Smoke test passed?</b>"}:::gate
+  j["<b>8. Release to the internal fleet group</b>"]:::app
+  r["<b>Rollback</b><br/>see the rollback diagram"]:::deny
+  x["<b>Stop and report</b><br/>nothing is uploaded"]:::deny
+  a --> b --> c --> g1
+  g1 -->|"yes"| g2
+  g1 -->|"no"| x
+  g2 -->|"yes"| e
+  g2 -->|"no"| x
+  e --> f --> h --> i --> g3
+  g3 -->|"pass"| j
+  g3 -->|"fail"| r
+  classDef person fill:#DBEAFE,stroke:#1E3A8A,stroke-width:2px,color:#111827
+  classDef bot fill:#EDE9FE,stroke:#5B21B6,stroke-width:2px,color:#111827
+  classDef app fill:#DCFCE7,stroke:#166534,stroke-width:2px,color:#111827
+  classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
+  classDef ext fill:#FFFFFF,stroke:#4B5563,stroke-width:1.5px,stroke-dasharray:5 4,color:#111827
+  classDef approve fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
+  classDef gate fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef frame fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#111827

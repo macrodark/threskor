@@ -1,0 +1,60 @@
+%%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
+flowchart TB
+  accTitle: Threskor system context
+  accDescr: A creator bot builds, signs and tests an app and writes a delivery package. The package goes to the person who publishes. That person runs Threskor on their own Mac. Threskor checks the package, applies the local license check, and talks to App Store Connect with the user's own API key. The build is quarantined in an internal canary group, tested on a canary device, and then released to the internal fleet group, or rolled back.
+  subgraph T["Threskor: system context"]
+    direction TB
+    subgraph CREATE["Creator side"]
+      direction TB
+      bot["<b>Creator bot</b><br/>[Bot]<br/>builds, signs and tests the app"]:::bot
+      pkg["<b>Delivery package</b><br/>[Folder]<br/>signed ipa, SHA256SUMS, notes"]:::store
+      bot -->|"writes"| pkg
+    end
+    pub["<b>Person who publishes</b><br/>[Person]<br/>receives the package and decides"]:::person
+    subgraph MAC["Trust boundary: the publisher's Mac"]
+      direction TB
+      thr["<b>Threskor</b><br/>[Local tool]<br/>verify, upload, canary, release, rollback"]:::app
+      lic["<b>License check</b><br/>[Local module]<br/>free own use, service needs a license"]:::gate
+      reg["<b>Fleet registry</b><br/>[Local file]<br/>every build and every state"]:::store
+      key["<b>User's API key file</b><br/>[Local file]<br/>read in place, never copied"]:::store
+      lic -.->|"allows or blocks"| thr
+      key -.->|"read when signing a request"| thr
+      thr -->|"records"| reg
+    end
+    subgraph APPLE["Trust boundary: external service"]
+      direction TB
+      asc["<b>App Store Connect</b><br/>[External service]<br/>receives the build and processes it"]:::ext
+      can["<b>Internal canary group</b><br/>quarantine"]:::ext
+      fleet["<b>Internal fleet group</b><br/>all internal testers"]:::ext
+      asc --> can
+      can -->|"smoke test passed"| fleet
+    end
+    dev["<b>Canary device</b><br/>[Tester device]<br/>installs the canary build"]:::person
+    pkg -->|"handed over"| pub
+    pub ==>|"runs each command"| thr
+    thr -->|"HTTPS, user's own API key"| asc
+    can -->|"install"| dev
+    dev -.->|"smoke test result, entered by the publisher"| pub
+  end
+  subgraph LEG["Legend"]
+    direction LR
+    l1["Person or device"]:::person
+    l2["Bot"]:::bot
+    l3["Threskor"]:::app
+    l4["Local file"]:::store
+    l5["External service"]:::ext
+    l6["Decision"]:::approve
+    l1 ~~~ l2 ~~~ l3
+    l4 ~~~ l5 ~~~ l6
+  end
+  T ~~~ LEG
+  classDef person fill:#DBEAFE,stroke:#1E3A8A,stroke-width:2px,color:#111827
+  classDef bot fill:#EDE9FE,stroke:#5B21B6,stroke-width:2px,color:#111827
+  classDef app fill:#DCFCE7,stroke:#166534,stroke-width:2px,color:#111827
+  classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
+  classDef ext fill:#FFFFFF,stroke:#4B5563,stroke-width:1.5px,stroke-dasharray:5 4,color:#111827
+  classDef approve fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
+  classDef gate fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef frame fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#111827
+  class T frame

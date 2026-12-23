@@ -1,0 +1,26 @@
+%%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
+flowchart TD
+  accTitle: Threskor rollback
+  accDescr: When the canary smoke test fails or a crash is reported, the publisher runs rollback. Threskor removes the defective build from the canary and fleet groups, expires it, finds the last stable build in the local registry, and distributes that stable build again to the fleet group. Devices that already installed the defective build keep it until TestFlight offers the stable build again.
+  a["<b>Canary smoke test failed or crash reported</b>"]:::deny
+  b["<b>Publisher runs threskor rollback</b>"]:::person
+  c["<b>Remove the defective build from the canary and fleet groups</b>"]:::app
+  d["<b>Expire the defective build</b><br/>testers can no longer install it"]:::app
+  g{"<b>Is a previous stable build in the registry?</b>"}:::gate
+  e["<b>Distribute the previous stable build again to the fleet group</b>"]:::app
+  n["<b>Nothing to redistribute</b><br/>reported to the publisher"]:::store
+  f["<b>Record rolled back in the fleet registry</b>"]:::store
+  l["<b>Platform limit</b><br/>a build already installed on a device is not removed remotely.<br/>The tester updates when TestFlight offers the stable build."]:::ext
+  a --> b --> c --> d --> g
+  g -->|"yes"| e --> f
+  g -->|"no"| n --> f
+  f -.-> l
+  classDef person fill:#DBEAFE,stroke:#1E3A8A,stroke-width:2px,color:#111827
+  classDef bot fill:#EDE9FE,stroke:#5B21B6,stroke-width:2px,color:#111827
+  classDef app fill:#DCFCE7,stroke:#166534,stroke-width:2px,color:#111827
+  classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
+  classDef ext fill:#FFFFFF,stroke:#4B5563,stroke-width:1.5px,stroke-dasharray:5 4,color:#111827
+  classDef approve fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
+  classDef gate fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef frame fill:#FFFFFF,stroke:#9CA3AF,stroke-width:1px,color:#111827

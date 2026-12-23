@@ -1,0 +1,37 @@
+%%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
+stateDiagram-v2
+  accTitle: Threskor build lifecycle
+  accDescr: A build enters the registry as verified. It is uploaded, processed, and placed in the canary group. A passed smoke test allows release to the fleet. A failed smoke test or a crash leads to rollback. A build that fails processing is marked failed.
+  state "Threskor: build lifecycle in the fleet registry" as L {
+    Verified: Verified package
+    Uploaded: Uploaded to App Store Connect
+    Processing: Processing after upload
+    Canary: Quarantined in canary group
+    Passed: Canary smoke test passed
+    FailedCanary: Canary smoke test failed
+    Fleet: Released to fleet group
+    RolledBack: Rolled back
+    Failed: Failed processing
+    [*] --> Verified: package checked
+    Verified --> Uploaded: upload accepted
+    Uploaded --> Processing: processing starts
+    Processing --> Canary: processed and<br/>assigned to canary
+    Processing --> Failed: processing<br/>fails
+    Canary --> Passed: smoke test pass
+    Canary --> FailedCanary: smoke test fail<br/>or crash
+    Passed --> Fleet: publisher releases
+    FailedCanary --> RolledBack: rollback
+    Fleet --> RolledBack: crash reported,<br/>rollback
+    RolledBack --> [*]
+    Failed --> [*]
+  }
+  classDef app fill:#DCFCE7,stroke:#166534,stroke-width:2px,color:#111827
+  classDef approve fill:#FEF3C7,stroke:#92400E,stroke-width:2px,color:#111827
+  classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
+  classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
+  classDef frame fill:#FFFFFF,stroke:#9CA3AF,color:#111827
+  class Verified,Uploaded,Processing store
+  class Canary,Passed approve
+  class Fleet app
+  class FailedCanary,RolledBack,Failed deny
+  class L frame
