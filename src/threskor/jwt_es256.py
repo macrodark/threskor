@@ -57,6 +57,15 @@ def check_key_file(key_path: str) -> None:
         raise ConfigError("The API key file was not found at the configured location.")
     if not os.access(key_path, os.R_OK):
         raise ConfigError("The API key file cannot be read by this user.")
+    try:
+        mode = os.stat(key_path).st_mode
+    except OSError:
+        raise ConfigError("The API key file permissions could not be inspected.")
+    if mode & 0o077:
+        raise ConfigError(
+            "The API key file permissions are too open for a private key. "
+            "Restrict it to owner only with: chmod 600 <key_file>"
+        )
     openssl = find_openssl()
     result = subprocess.run(
         [openssl, "pkey", "-in", key_path, "-noout"],

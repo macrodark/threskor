@@ -5,12 +5,20 @@ Expected contents:
   SHA256SUMS, with one line per file: the hash, two spaces, the file name
   package.json, optional, with notes from the creator bot
 
+Code signature verification uses the macOS codesign system tool when running on macOS.
+Outside macOS, codesign is not available, so verification reports the signature as not verified
+rather than claiming the package is signed.
+
 Nothing in this module uses the network.
 """
 
 import hashlib
 import os
 import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
 import zipfile
 
 from .errors import PackageError
@@ -20,14 +28,6 @@ SUMS_FILE = "SHA256SUMS"
 
 def sha256_of(path: str) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def md5_of(path: str) -> str:
-    h = hashlib.md5()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
@@ -86,7 +86,100 @@ def read_ipa_info(ipa_path: str) -> dict:
     }
 
 
-def verify(folder: str) -> dict:
+def find_codesign() -> str | None:
+    for candidate in ("/usr/bin/codesign", shutil.which("codesign")):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _safe_extract_payload(zf: zipfile.ZipFile, dest_dir: str) -> str:
+    dest_abs = os.path.abspath(dest_dir)
+    app_dirs = sorted({
+        n.split("/", 2)[0] + "/" + n.split("/", 2)[1]
+        for n in zf.namelist()
+        if n.startswith("Payload/") and len(n.split("/")) >= 2 and n.split("/")[1].endswith(".app")
+    })
+    if not app_dirs:
+        raise PackageError("The .ipa file has no .app bundle inside Payload.")
+    target_prefix = app_dirs[0] + "/"
+    for member in zf.infolist():
+        name = member.filename
+        if name != app_dirs[0] and not name.startswith(target_prefix):
+            continue
+        out_path = os.path.abspath(os.path.join(dest_abs, name))
+        if not (out_path == dest_abs or out_path.startswith(dest_abs + os.sep)):
+            raise PackageError("The .ipa archive contains an unsafe path.")
+        if member.is_dir():
+            os.makedirs(out_path, exist_ok=True)
+            continue
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with zf.open(member, "r") as src, open(out_path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        perm = (member.external_attr >> 16) & 0o777
+        if perm:
+            os.chmod(out_path, perm)
+    return os.path.join(dest_abs, app_dirs[0])
+
+
+def check_code_signature(ipa_path: str) -> dict:
+    """Verify the Apple code signature of the .app inside an .ipa on macOS.
+
+    Isolated behind a clear result structure: on non macOS systems it returns
+    checked=False and valid=None and never claims the archive is signed.
+    """
+    if sys.platform != "darwin":
+        return {
+            "checked": False,
+            "valid": None,
+            "status": "unverified_non_macos",
+            "detail": "Apple code signature was not checked because codesign is available only on macOS.",
+        }
+    codesign = find_codesign()
+    if not codesign:
+        return {
+            "checked": False,
+            "valid": False,
+            "status": "codesign_missing",
+            "detail": "codesign was not found on macOS; cannot verify the Apple code signature.",
+        }
+    try:
+        with tempfile.TemporaryDirectory(prefix="threskor-codesign-") as tmp_dir:
+            with zipfile.ZipFile(ipa_path) as zf:
+                app_dir = _safe_extract_payload(zf, tmp_dir)
+            res = subprocess.run(
+                [codesign, "--verify", "--deep", "--strict", app_dir],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                return {
+                    "checked": True,
+                    "valid": True,
+                    "status": "valid",
+                    "detail": "Apple code signature verified with codesign.",
+                }
+            err = (res.stderr or res.stdout or "").strip().splitlines()
+            summary = err[0] if err else "codesign returned exit code %d" % res.returncode
+            return {
+                "checked": True,
+                "valid": False,
+                "status": "invalid",
+                "detail": summary[:300],
+            }
+    except PackageError:
+        raise
+    except Exception as exc:
+        return {
+            "checked": True,
+            "valid": False,
+            "status": "error",
+            "detail": "Code signature verification failed: %s" % exc.__class__.__name__,
+        }
+
+
+def verify(folder: str, check_signature: bool = True) -> dict:
     folder = os.path.abspath(os.path.expanduser(folder))
     ipa = find_ipa(folder)
     sums = read_sums(folder)
@@ -114,6 +207,17 @@ def verify(folder: str) -> dict:
     for field in ("bundle_id", "version", "build"):
         if not info[field]:
             raise PackageError("The app Info.plist has no %s." % field)
+    if check_signature:
+        sig = check_code_signature(ipa)
+        if sys.platform == "darwin" and sig.get("valid") is not True:
+            raise PackageError("Apple code signature verification failed: %s" % sig.get("detail", "invalid signature"))
+    else:
+        sig = {
+            "checked": False,
+            "valid": None,
+            "status": "skipped",
+            "detail": "Code signature check was explicitly disabled by the caller.",
+        }
     return {
         "folder": folder,
         "ipa": ipa,
@@ -121,6 +225,7 @@ def verify(folder: str) -> dict:
         "ipa_sha256": sums[ipa_name],
         "ipa_size": os.path.getsize(ipa),
         "files_checked": checked,
+        "code_signature": sig,
         **info,
     }
 

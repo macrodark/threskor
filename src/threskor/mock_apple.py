@@ -8,6 +8,7 @@ import json
 import os
 
 from . import config as config_mod
+from . import filelock
 from .errors import AppleError
 
 
@@ -20,12 +21,28 @@ class MockAppleClient:
     def _load(self) -> dict:
         if not os.path.exists(self.path):
             return {
-                "apps": {"com.example.demo": {"id": "MOCKAPP1", "name": "Demo"}},
+                "apps": {
+            "com.example.demo": {"id": "MOCKAPP1", "name": "Demo"},
+            "com.example.alpha": {"id": "MOCKAPP_ALPHA", "name": "Alpha"},
+            "com.example.beta": {"id": "MOCKAPP_BETA", "name": "Beta"},
+            "com.example.gamma": {"id": "MOCKAPP_GAMMA", "name": "Gamma"},
+            "com.example.delta": {"id": "MOCKAPP_DELTA", "name": "Delta"},
+        },
                 "uploads": {},
                 "builds": {},
                 "groups": {
                     "G_CANARY": {"app": "MOCKAPP1", "name": "Canary", "internal": True, "auto": False, "builds": []},
                     "G_FLEET": {"app": "MOCKAPP1", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                    "G_CANARY_ALPHA": {"app": "MOCKAPP_ALPHA", "name": "Canary", "internal": True, "auto": False, "builds": []},
+                    "G_FLEET_ALPHA": {"app": "MOCKAPP_ALPHA", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                    "G_CANARY_BETA": {"app": "MOCKAPP_BETA", "name": "Canary", "internal": True, "auto": False, "builds": []},
+                    "G_FLEET_BETA": {"app": "MOCKAPP_BETA", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                    "G_CANARY_GAMMA": {"app": "MOCKAPP_GAMMA", "name": "Canary", "internal": True, "auto": False, "builds": []},
+                    "G_FLEET_GAMMA": {"app": "MOCKAPP_GAMMA", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                    "G_CANARY_DELTA": {"app": "MOCKAPP_DELTA", "name": "Canary", "internal": True, "auto": False, "builds": []},
+                    "G_FLEET_DELTA": {"app": "MOCKAPP_DELTA", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                    "G_CANARY_BETA2": {"app": "MOCKAPP_BETA", "name": "Canary Beta", "internal": True, "auto": False, "builds": []},
+                    "G_FLEET_BETA2": {"app": "MOCKAPP_BETA", "name": "Fleet Beta", "internal": True, "auto": False, "builds": []},
                 },
                 "checks_before_processed": 1,
             }
@@ -34,8 +51,12 @@ class MockAppleClient:
 
     def _save(self, data: dict) -> None:
         config_mod.ensure_home()
-        with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, sort_keys=True)
+        filelock.write_json_atomic(self.path, data)
+
+    def _locked(self):
+        """Serialize read, modify and write cycles of the mock state across processes and threads."""
+        config_mod.ensure_home()
+        return filelock.locked(self.path)
 
     def check_access(self) -> int:
         return len(self._load()["apps"])
@@ -47,34 +68,41 @@ class MockAppleClient:
         return dict(apps[bundle_id])
 
     def upload_build(self, app_id: str, ipa_path: str, version: str, build: str, platform: str) -> str:
-        data = self._load()
-        upload_id = "MOCKUP%d" % (len(data["uploads"]) + 1)
-        data["uploads"][upload_id] = {
-            "app": app_id, "version": version, "build": build, "platform": platform,
-            "checks": 0, "size": os.path.getsize(ipa_path),
-        }
-        self._save(data)
-        return upload_id
+        with self._locked():
+            data = self._load()
+            upload_id = "MOCKUP%d" % (len(data["uploads"]) + 1)
+            data["uploads"][upload_id] = {
+                "app": app_id, "version": version, "build": build, "platform": platform,
+                "checks": 0, "size": os.path.getsize(ipa_path),
+            }
+            self._save(data)
+            return upload_id
 
     def upload_state(self, upload_id: str) -> dict:
-        data = self._load()
-        up = data["uploads"].get(upload_id)
-        if not up:
-            raise AppleError("The mock upload was not found.")
-        up["checks"] += 1
-        done = up["checks"] > int(data.get("checks_before_processed", 1))
-        if done:
-            bid = "MOCKBUILD" + str(up["build"])
-            data["builds"].setdefault(bid, {
-                "app": up["app"], "version": up["version"], "build": up["build"],
-                "processing": "VALID", "expired": False,
-            })
-        self._save(data)
-        return {"state": "COMPLETE" if done else "PROCESSING", "errors": []}
+        with self._locked():
+            data = self._load()
+            up = data["uploads"].get(upload_id)
+            if not up:
+                raise AppleError("The mock upload was not found.")
+            up["checks"] += 1
+            done = up["checks"] > int(data.get("checks_before_processed", 1))
+            if done:
+                if up["app"] == "MOCKAPP1":
+                    bid = "MOCKBUILD" + str(up["build"])
+                else:
+                    bid = "MOCKBUILD_%s_%s" % (up["app"], up["build"])
+                data["builds"].setdefault(bid, {
+                    "app": up["app"], "version": up["version"], "build": up["build"],
+                    "processing": "VALID", "expired": False,
+                })
+            self._save(data)
+            return {"state": "COMPLETE" if done else "PROCESSING", "errors": []}
 
     def find_build(self, app_id: str, version: str, build: str) -> dict | None:
         for bid, b in self._load()["builds"].items():
             if b["app"] == app_id and str(b["build"]) == str(build):
+                if version and str(b.get("version", "")) != str(version):
+                    continue
                 return {"id": bid, "processing": b["processing"], "expired": b["expired"]}
         return None
 
@@ -96,23 +124,26 @@ class MockAppleClient:
         return data["groups"][group_id]
 
     def add_build_to_group(self, group_id: str, build_id: str) -> None:
-        data = self._load()
-        g = self._group(data, group_id)
-        if build_id not in g["builds"]:
-            g["builds"].append(build_id)
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            g = self._group(data, group_id)
+            if build_id not in g["builds"]:
+                g["builds"].append(build_id)
+            self._save(data)
 
     def remove_build_from_group(self, group_id: str, build_id: str) -> None:
-        data = self._load()
-        g = self._group(data, group_id)
-        g["builds"] = [b for b in g["builds"] if b != build_id]
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            g = self._group(data, group_id)
+            g["builds"] = [b for b in g["builds"] if b != build_id]
+            self._save(data)
 
     def expire_build(self, build_id: str) -> None:
-        data = self._load()
-        if build_id not in data["builds"]:
-            raise AppleError("Mock build not found.")
-        data["builds"][build_id]["expired"] = True
-        for g in data["groups"].values():
-            g["builds"] = [b for b in g["builds"] if b != build_id]
-        self._save(data)
+        with self._locked():
+            data = self._load()
+            if build_id not in data["builds"]:
+                raise AppleError("Mock build not found.")
+            data["builds"][build_id]["expired"] = True
+            for g in data["groups"].values():
+                g["builds"] = [b for b in g["builds"] if b != build_id]
+            self._save(data)

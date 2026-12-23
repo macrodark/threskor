@@ -2,6 +2,9 @@
 
 It stores only build facts: app bundle id, version, build number, checksum, state and times.
 It stores no personal data and never leaves this computer.
+
+Every change is a read, modify and write cycle held under a local file lock, so several bots
+working at the same time on several applications never lose or corrupt records.
 """
 
 import datetime
@@ -9,6 +12,7 @@ import json
 import os
 
 from . import config as config_mod
+from . import filelock
 from .errors import StateError
 
 STATES = (
@@ -47,27 +51,68 @@ def load() -> dict:
 def save(data: dict) -> None:
     config_mod.ensure_home()
     path = config_mod.registry_path()
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    with filelock.locked(path):
+        filelock.write_json_atomic(path, data)
+
+
+def _modify(change):
+    config_mod.ensure_home()
+    with filelock.locked(config_mod.registry_path()):
+        data = load()
+        result = change(data)
+        filelock.write_json_atomic(config_mod.registry_path(), data)
+        return result
+
+
+def _same(b: dict, bundle_id: str, build: str) -> bool:
+    return b.get("bundle_id") == bundle_id and str(b.get("build")) == str(build)
 
 
 def add(entry: dict) -> dict:
-    data = load()
     entry = dict(entry)
     entry.setdefault("history", [])
     entry["history"].append({"at": now(), "state": entry.get("state", "verified")})
-    data["builds"].append(entry)
-    save(data)
+
+    def change(data):
+        data["builds"].append(entry)
+
+    _modify(change)
     return entry
+
+
+def claim(entry: dict, allowed_states=("failed",)) -> dict:
+    """Add a new build, or restart one that is in an allowed state, as one locked step.
+
+    If the build is already recorded in another state, raise StateError. Because the check and
+    the write happen under the same lock, two bots cannot both start the same build.
+    """
+    entry = dict(entry)
+
+    def change(data):
+        for b in data["builds"]:
+            if _same(b, entry["bundle_id"], entry["build"]):
+                if b.get("state") not in allowed_states:
+                    raise StateError(
+                        "Build %s is already in the fleet registry with state %s." % (entry["build"], b.get("state"))
+                    )
+                for key in ("app_id", "ipa_sha256", "version", "mock", "provider", "source"):
+                    if key in entry:
+                        b[key] = entry[key]
+                b["state"] = entry.get("state", "verified")
+                b.setdefault("history", []).append({"at": now(), "state": b["state"], "note": "started again"})
+                return dict(b)
+        new = dict(entry)
+        new.setdefault("history", [])
+        new["history"].append({"at": now(), "state": new.get("state", "verified")})
+        data["builds"].append(new)
+        return dict(new)
+
+    return _modify(change)
 
 
 def find(bundle_id: str, build: str) -> dict | None:
     for b in load()["builds"]:
-        if b.get("bundle_id") == bundle_id and str(b.get("build")) == str(build):
+        if _same(b, bundle_id, build):
             return b
     return None
 
@@ -75,16 +120,20 @@ def find(bundle_id: str, build: str) -> dict | None:
 def update(bundle_id: str, build: str, state: str | None = None, note: str = "", **fields) -> dict:
     if state is not None and state not in STATES:
         raise StateError("Unknown state: %s" % state)
-    data = load()
-    for b in data["builds"]:
-        if b.get("bundle_id") == bundle_id and str(b.get("build")) == str(build):
-            b.update(fields)
-            if state is not None:
-                b["state"] = state
-                b.setdefault("history", []).append({"at": now(), "state": state, "note": note} if note else {"at": now(), "state": state})
-            save(data)
-            return b
-    raise StateError("Build %s of %s is not in the fleet registry." % (build, bundle_id))
+
+    def change(data):
+        for b in data["builds"]:
+            if _same(b, bundle_id, build):
+                b.update(fields)
+                if state is not None:
+                    b["state"] = state
+                    b.setdefault("history", []).append(
+                        {"at": now(), "state": state, "note": note} if note else {"at": now(), "state": state}
+                    )
+                return dict(b)
+        raise StateError("Build %s of %s is not in the fleet registry." % (build, bundle_id))
+
+    return _modify(change)
 
 
 def builds_for(bundle_id: str) -> list:

@@ -4,6 +4,7 @@ Only actions needed for internal beta delivery are implemented. Threskor never s
 App Store review.
 """
 
+import os
 import time
 from urllib.parse import quote
 
@@ -54,7 +55,6 @@ class AppleClient:
             }
         })
         upload_id = created["data"]["id"]
-        import os
         reserved = self.call("POST", "/v1/buildUploadFiles", {
             "data": {
                 "type": "buildUploadFiles",
@@ -96,18 +96,34 @@ class AppleClient:
 
     def find_build(self, app_id: str, version: str, build: str) -> dict | None:
         path = (
-            "/v1/builds?filter[app]=%s&filter[version]=%s&limit=20"
+            "/v1/builds?filter[app]=%s&filter[version]=%s&include=preReleaseVersion&limit=20"
             % (quote(app_id), quote(build))
         )
+        if version:
+            path += "&filter[preReleaseVersion.version]=%s" % quote(version)
         data = self.call("GET", path)
+        prv_versions = {}
+        for item in data.get("included", []) or []:
+            if item.get("type") == "preReleaseVersions":
+                prv_versions[item.get("id")] = str(item.get("attributes", {}).get("version", ""))
         for b in data.get("data", []):
             attrs = b.get("attributes", {})
-            if str(attrs.get("version")) == str(build):
-                return {
-                    "id": b["id"],
-                    "processing": attrs.get("processingState", ""),
-                    "expired": bool(attrs.get("expired", False)),
-                }
+            if str(attrs.get("version")) != str(build):
+                continue
+            if version:
+                prv_id = (
+                    b.get("relationships", {})
+                    .get("preReleaseVersion", {})
+                    .get("data", {})
+                    .get("id")
+                )
+                if prv_id and prv_id in prv_versions and prv_versions[prv_id] != str(version):
+                    continue
+            return {
+                "id": b["id"],
+                "processing": attrs.get("processingState", ""),
+                "expired": bool(attrs.get("expired", False)),
+            }
         return None
 
     def list_groups(self, app_id: str) -> list:

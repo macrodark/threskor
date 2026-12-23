@@ -1,8 +1,10 @@
 """Local configuration. Everything lives in one folder on the user's own computer."""
 
+import copy
 import json
 import os
 
+from . import filelock
 from .errors import ConfigError
 
 DEFAULTS = {
@@ -17,7 +19,12 @@ DEFAULTS = {
     "commercial_license_path": "",
     "processing_timeout_minutes": 60,
     "poll_seconds": 30,
+    "apps": [],
+    "inbox_workers": 4,
 }
+
+APP_FIELDS = ("bundle_id", "app_id", "name", "canary_group", "fleet_group", "platform")
+MAX_INBOX_WORKERS = 64
 
 PLATFORMS = ("IOS", "MAC_OS", "TV_OS", "VISION_OS")
 
@@ -48,7 +55,7 @@ def ensure_home() -> str:
 
 
 def load() -> dict:
-    cfg = dict(DEFAULTS)
+    cfg = copy.deepcopy(DEFAULTS)
     path = config_path()
     if os.path.exists(path):
         try:
@@ -61,20 +68,45 @@ def load() -> dict:
         for key, value in stored.items():
             if key in DEFAULTS:
                 cfg[key] = value
+        try:
+            cfg["schema"] = int(stored.get("schema", 1))
+        except (TypeError, ValueError):
+            cfg["schema"] = 1
     return cfg
+
+
+def _clean(cfg: dict) -> dict:
+    clean = {k: cfg.get(k, copy.deepcopy(DEFAULTS[k])) for k in DEFAULTS}
+    # Keep the schema version written by the migrations, and never lower a newer one.
+    try:
+        schema = int(cfg.get("schema", 0) or 0)
+    except (TypeError, ValueError):
+        schema = 0
+    if schema:
+        clean["schema"] = schema
+    return clean
 
 
 def save(cfg: dict) -> str:
     ensure_home()
     path = config_path()
-    clean = {k: cfg.get(k, DEFAULTS[k]) for k in DEFAULTS}
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(clean, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    clean = _clean(cfg)
+    with filelock.locked(path):
+        filelock.write_json_atomic(path, clean)
     return path
+
+
+def update(change) -> dict:
+    """Load, change and save the configuration as one locked step, so simultaneous bots
+    that add different applications do not lose each other's changes."""
+    ensure_home()
+    with filelock.locked(config_path()):
+        cfg = load()
+        change(cfg)
+        path = config_path()
+        clean = _clean(cfg)
+        filelock.write_json_atomic(path, clean)
+        return clean
 
 
 def validate_platform(value: str) -> str:
@@ -82,3 +114,42 @@ def validate_platform(value: str) -> str:
     if v not in PLATFORMS:
         raise ConfigError("Platform must be one of: %s" % ", ".join(PLATFORMS))
     return v
+
+
+def validate_workers(value) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ConfigError("The number of inbox workers must be a whole number.")
+    if n < 1 or n > MAX_INBOX_WORKERS:
+        raise ConfigError("The number of inbox workers must be between 1 and %d." % MAX_INBOX_WORKERS)
+    return n
+
+
+def apps(cfg: dict) -> list:
+    """Return the configured list of applications, cleaned. A bad entry is skipped, not fatal."""
+    raw = cfg.get("apps")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        bundle = str(item.get("bundle_id") or "").strip()
+        if not bundle or bundle in seen:
+            continue
+        seen.add(bundle)
+        entry = {k: item.get(k, "") for k in APP_FIELDS}
+        entry["bundle_id"] = bundle
+        for k in APP_FIELDS:
+            entry[k] = "" if entry[k] is None else str(entry[k]).strip()
+        out.append(entry)
+    return out
+
+
+def find_app(cfg: dict, bundle_id: str) -> dict | None:
+    for a in apps(cfg):
+        if a["bundle_id"] == bundle_id:
+            return a
+    return None

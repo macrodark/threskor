@@ -2,7 +2,7 @@
 
 Allowed destinations:
 1. The App Store Connect API host, api.appstoreconnect.apple.com, over HTTPS, with the user's token.
-2. The upload addresses that App Store Connect returns in its own upload operations, over HTTPS.
+2. Upload addresses on Apple domains returned by App Store Connect in its own upload operations, over HTTPS.
 
 No other host is contacted. There is no telemetry, no analytics and no reporting.
 """
@@ -16,6 +16,7 @@ from .errors import AppleError
 
 API_HOST = "api.appstoreconnect.apple.com"
 API_BASE = "https://" + API_HOST
+UPLOAD_HOST_SUFFIX = ".apple.com"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -26,12 +27,31 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(NoRedirect)
 
 
+def _is_apple_upload_host(host: str) -> bool:
+    if not host:
+        return False
+    if host == API_HOST:
+        return True
+    return host.endswith(UPLOAD_HOST_SUFFIX) and len(host) > len(UPLOAD_HOST_SUFFIX)
+
+
 def _check_url(url: str, api_call: bool) -> None:
+    if not url or any(ch.isspace() for ch in url):
+        raise AppleError("The request address is not valid.")
     parts = urlparse(url)
     if parts.scheme != "https":
         raise AppleError("Only HTTPS connections are allowed.")
-    if api_call and parts.hostname != API_HOST:
-        raise AppleError("API calls may only go to App Store Connect.")
+    if parts.username is not None or parts.password is not None:
+        raise AppleError("Credentials inside the request address are not allowed.")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise AppleError("The request address has no host.")
+    if api_call:
+        if host != API_HOST:
+            raise AppleError("API calls may only go to App Store Connect.")
+    else:
+        if not _is_apple_upload_host(host):
+            raise AppleError("Build uploads may only go to Apple hosts over HTTPS.")
 
 
 def api_request(method: str, path: str, token: str, body: dict | None = None) -> dict:

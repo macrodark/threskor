@@ -1,16 +1,25 @@
 """Command line interface of Threskor."""
 
 import argparse
+import contextlib
+import contextvars
 import getpass
+import json
+import io
 import os
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
-from . import __version__, config as config_mod, jwt_es256, license_gate, package_check, registry
+from . import __version__, activity, apps as apps_mod, config as config_mod, jwt_es256, license_gate
+from . import package_check, registry
 from .apple import AppleClient
-from .errors import LicenseBlocked, StateError, ThreskorError
+from .errors import AppleError, ConfigError, LicenseBlocked, PackageError, StateError, ThreskorError
 from .mock_apple import MockAppleClient
+
+TARGET_PYTHON = (3, 15)
 
 PRIVACY = (
     "Privacy: Threskor keeps one hundred percent of your data on your computer and collects zero data. "
@@ -18,8 +27,14 @@ PRIVACY = (
 )
 
 
+_OUT = contextvars.ContextVar("threskor_out", default=None)
+
+
 def say(msg: str = "") -> None:
-    print(msg)
+    """Print one line. Inside a concurrent inbox worker the line goes to that worker's own
+    buffer, so the output of different applications is never interleaved."""
+    sink = _OUT.get()
+    print(msg, file=sink if sink is not None else sys.stdout)
 
 
 def client_for(args, cfg):
@@ -38,6 +53,30 @@ def guard_license(cfg) -> None:
             + ". Personal use for your own apps stays free. Offering Threskor as a service to others "
             "needs a commercial license from Macrodark."
         )
+
+
+def _require_safe_group(group: dict, role: str) -> dict:
+    """Refuse non internal groups and groups with automatic or unknown distribution."""
+    name = group.get("name", "")
+    if group.get("internal") is not True:
+        raise AppleError(
+            "The %s group %s is not an internal TestFlight group. "
+            "Threskor distributes only to internal groups." % (role, name)
+        )
+    auto = group.get("auto")
+    if auto is True:
+        raise AppleError(
+            "The %s group %s has automatic distribution enabled (hasAccessToAllBuilds is true), "
+            "which bypasses canary quarantine. Disable automatic distribution in App Store Connect."
+            % (role, name)
+        )
+    if auto is not False:
+        raise AppleError(
+            "The %s group %s has an unknown automatic distribution setting (hasAccessToAllBuilds is missing). "
+            "Threskor refuses to distribute to groups whose manual mode cannot be confirmed."
+            % (role, name)
+        )
+    return group
 
 
 def cmd_version(args) -> int:
@@ -95,7 +134,16 @@ def cmd_configure(args) -> int:
         if value is not None and value != "":
             cfg[key] = os.path.abspath(os.path.expanduser(value)) if key in ("key_path", "commercial_license_path") else value
     cfg["platform"] = config_mod.validate_platform(cfg["platform"])
-    path = config_mod.save(cfg)
+    if getattr(args, "inbox_workers", None) is not None:
+        cfg["inbox_workers"] = config_mod.validate_workers(args.inbox_workers)
+    chosen = dict(cfg)
+
+    def change(stored):
+        for key in list(fields) + ["platform", "inbox_workers"]:
+            stored[key] = chosen[key]
+
+    config_mod.update(change)
+    path = config_mod.config_path()
     say("Configuration saved: %s" % path)
     say("The API key itself stays in the file you named. Threskor does not copy it.")
     return 0
@@ -105,12 +153,25 @@ def cmd_doctor(args) -> int:
     cfg = config_mod.load()
     problems = 0
     say("Threskor %s" % __version__)
-    say("Python %s" % sys.version.split()[0])
+    py_ver = sys.version.split()[0]
+    if sys.version_info >= TARGET_PYTHON:
+        say("Python %s (target %d.%d met)" % (py_ver, TARGET_PYTHON[0], TARGET_PYTHON[1]))
+    else:
+        say("Python %s (target is Python %d.%d)" % (py_ver, TARGET_PYTHON[0], TARGET_PYTHON[1]))
     try:
         say("openssl: %s" % jwt_es256.find_openssl())
     except ThreskorError as exc:
         problems += 1
         say("openssl: missing (%s)" % exc)
+    if sys.platform == "darwin":
+        cs = package_check.find_codesign()
+        if cs:
+            say("codesign: %s" % cs)
+        else:
+            problems += 1
+            say("codesign: missing")
+    else:
+        say("codesign: unavailable outside macOS (Apple code signature checks run only on macOS)")
     say("Local folder: %s" % config_mod.home_dir())
     decision = license_gate.evaluate(cfg)
     say("License mode: %s, %s" % (decision["mode"], "allowed" if decision["allowed"] else "blocked"))
@@ -121,7 +182,7 @@ def cmd_doctor(args) -> int:
     elif cfg["key_path"]:
         try:
             jwt_es256.check_key_file(os.path.expanduser(cfg["key_path"]))
-            say("API key file: present and readable, format looks valid")
+            say("API key file: present and readable, permissions ok, format looks valid")
         except ThreskorError as exc:
             problems += 1
             say("API key file: %s" % exc)
@@ -161,23 +222,47 @@ def cmd_verify(args) -> int:
     say("Version %s, build %s" % (info["version"], info["build"]))
     say("Files checked: %d" % len(info["files_checked"]))
     say("SHA256 of the ipa: %s" % info["ipa_sha256"])
+    sig = info.get("code_signature", {})
+    if sig.get("valid") is True:
+        say("Code signature: verified with codesign")
+    else:
+        say("Code signature: not verified (%s)" % sig.get("detail", "unknown"))
     return 0
 
 
 def _resolve_app(client, cfg, info) -> str:
-    if cfg.get("app_id"):
-        return cfg["app_id"]
+    settings = apps_mod.settings_for(cfg, info["bundle_id"])
+    if settings["app_id"]:
+        return settings["app_id"]
     return client.find_app(info["bundle_id"])["id"]
+
+
+def _app_settings(cfg, bundle_id) -> dict:
+    return apps_mod.settings_for(cfg, bundle_id)
 
 
 def cmd_groups(args) -> int:
     cfg = config_mod.load()
     guard_license(cfg)
     client = client_for(args, cfg)
-    app_id = cfg.get("app_id") or client.find_app(args.bundle_id or "")["id"]
+    settings = _app_settings(cfg, args.bundle_id)
+    if settings["app_id"]:
+        app_id = settings["app_id"]
+    elif not args.bundle_id and len(config_mod.apps(cfg)) > 1:
+        raise ConfigError("Several applications are configured. Name one with: threskor groups --bundle-id <bundle id>")
+    elif not args.bundle_id and len(config_mod.apps(cfg)) == 1:
+        only = config_mod.apps(cfg)[0]
+        app_id = only["app_id"] or client.find_app(only["bundle_id"])["id"]
+    else:
+        app_id = client.find_app(args.bundle_id or "")["id"]
     for g in client.list_groups(app_id):
         kind = "internal" if g["internal"] else "external"
-        auto = "automatic distribution" if g["auto"] else "manual distribution"
+        if g["auto"] is True:
+            auto = "automatic distribution"
+        elif g["auto"] is False:
+            auto = "manual distribution"
+        else:
+            auto = "unknown distribution"
         say("%s (%s, %s)" % (g["name"], kind, auto))
     return 0
 
@@ -187,28 +272,28 @@ def cmd_deliver(args) -> int:
     guard_license(cfg)
     info = package_check.verify(args.package)
     say("Package verified: %s version %s build %s" % (info["bundle_id"], info["version"], info["build"]))
-    existing = registry.find(info["bundle_id"], info["build"])
-    if existing and existing.get("state") not in ("failed",):
-        raise StateError("Build %s is already in the fleet registry with state %s." % (info["build"], existing.get("state")))
+    app_cfg = _app_settings(cfg, info["bundle_id"])
     client = client_for(args, cfg)
     app_id = _resolve_app(client, cfg, info)
-    canary = client.group_by_name(app_id, cfg["canary_group"])
-    upload_id = client.upload_build(app_id, info["ipa"], info["version"], info["build"], cfg["platform"])
-    say("Upload accepted by %s." % ("the local mock backend" if client.mock else "App Store Connect"))
+    canary = _require_safe_group(client.group_by_name(app_id, app_cfg["canary_group"]), "canary")
     entry = {
         "bundle_id": info["bundle_id"],
         "version": info["version"],
         "build": info["build"],
         "ipa_sha256": info["ipa_sha256"],
         "app_id": app_id,
-        "upload_id": upload_id,
-        "state": "uploaded",
+        "upload_id": "",
+        "state": "verified",
         "mock": bool(client.mock),
+        "source": getattr(args, "source", "deliver") or "deliver",
     }
-    if existing:
-        registry.update(info["bundle_id"], info["build"], "uploaded", upload_id=upload_id)
-    else:
-        registry.add(entry)
+    provider = getattr(args, "provider", "") or ""
+    if provider:
+        entry["provider"] = provider
+    registry.claim(entry)
+    upload_id = client.upload_build(app_id, info["ipa"], info["version"], info["build"], app_cfg["platform"])
+    say("Upload accepted by %s." % ("the local mock backend" if client.mock else "App Store Connect"))
+    registry.update(info["bundle_id"], info["build"], "uploaded", upload_id=upload_id)
     deadline = time.time() + float(cfg["processing_timeout_minutes"]) * 60
     poll = 0 if client.mock else int(cfg["poll_seconds"])
     while True:
@@ -228,17 +313,18 @@ def cmd_deliver(args) -> int:
     build = None
     for _ in range(20):
         build = client.find_build(app_id, info["version"], info["build"])
-        if build and build.get("processing") in ("VALID", ""):
+        if build and build.get("processing") == "VALID":
             break
         time.sleep(poll)
-    if not build:
+    if not build or build.get("processing") != "VALID":
         registry.update(info["bundle_id"], info["build"], "processing")
-        say("The build is uploaded but not visible yet. Run threskor canary later.")
+        state_label = build.get("processing") if build else "not visible yet"
+        say("The build is not valid for distribution yet (%s). Run threskor canary later." % state_label)
         return 0
     registry.update(info["bundle_id"], info["build"], "processed", build_id=build["id"])
     client.add_build_to_group(canary["id"], build["id"])
     registry.update(info["bundle_id"], info["build"], "canary", note="assigned to canary group")
-    say("Build %s is in quarantine in the internal canary group %s." % (info["build"], cfg["canary_group"]))
+    say("Build %s is in quarantine in the internal canary group %s." % (info["build"], app_cfg["canary_group"]))
     say("Next: install it on the canary device, run the smoke test, then run threskor smoke with pass or fail.")
     return 0
 
@@ -247,18 +333,72 @@ def inbox_dir() -> str:
     return os.path.join(config_mod.home_dir(), "inbox")
 
 
-def cmd_inbox(args) -> int:
-    """Process every delivery package that a bot left in the local inbox, one after another.
+def _processing_lock(home: str):
+    """Hold the processing lock while this inbox run works, so migrations and updates know a
+    run is active. If the lock cannot be taken, the run still continues."""
+    from . import filelock, migrations
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(filelock.locked(migrations.processing_lock_path(), timeout=30))
+    except Exception:
+        pass
+    return stack
 
-    Each package is handled on its own. If one package fails, the failure is recorded and moved
-    aside, and the other packages are still processed.
+
+def _peek_bundle(folder: str) -> str:
+    """Read the bundle id of a package without checking it, only to group packages by application.
+    The full verification still runs later inside delivery."""
+    try:
+        ipa = package_check.find_ipa(folder)
+        return package_check.read_ipa_info(ipa)["bundle_id"] or ""
+    except Exception:
+        return ""
+
+
+def _claim_package(src: str, work: str, name: str) -> str | None:
+    """Move a package out of the inbox with one atomic rename. If another bot already took it,
+    return None so it is not processed twice."""
+    target = os.path.join(work, name)
+    if os.path.exists(target):
+        target = "%s.%d.%d" % (target, os.getpid(), threading.get_ident())
+    try:
+        os.rename(src, target)
+    except OSError:
+        return None
+    return target
+
+
+def _move_aside(src: str, folder: str, name: str) -> None:
+    target = os.path.join(folder, name)
+    if os.path.exists(target):
+        target = "%s.%d.%d" % (target, int(time.time()), os.getpid())
+    shutil.move(src, target)
+
+
+def cmd_inbox(args) -> int:
+    """Process every delivery package that bots left in the local inbox.
+
+    Packages of different applications run at the same time, with a configurable number of
+    workers. Packages of the same application run one after another, in the planned order, so
+    the builds of one application keep their order. Each package is claimed with an atomic
+    rename, so two bots that run the inbox at the same time never process the same package.
+    If one package or one application fails, the failure is recorded and moved aside, and the
+    other packages and applications are still processed.
     """
     cfg = config_mod.load()
     guard_license(cfg)
+    home = config_mod.home_dir()
     inbox = inbox_dir()
-    done = os.path.join(config_mod.home_dir(), "done")
-    failed = os.path.join(config_mod.home_dir(), "failed")
-    for d in (inbox, done, failed):
+    done = os.path.join(home, "done")
+    failed = os.path.join(home, "failed")
+    work = os.path.join(home, "processing")
+    config_mod.ensure_home()
+    with _processing_lock(home):
+        return _inbox_locked(args, cfg, home, inbox, done, failed, work)
+
+
+def _inbox_locked(args, cfg, home, inbox, done, failed, work) -> int:
+    for d in (inbox, done, failed, work):
         os.makedirs(d, mode=0o700, exist_ok=True)
     names = sorted(
         n for n in os.listdir(inbox)
@@ -267,21 +407,108 @@ def cmd_inbox(args) -> int:
     if not names:
         say("The inbox is empty: %s" % inbox)
         return 0
+    workers = getattr(args, "workers", None)
+    workers = config_mod.validate_workers(workers if workers is not None else cfg.get("inbox_workers", 4))
+    plan = None
+    try:
+        from .bot_link import plan_inbox
+        plan = plan_inbox(inbox, names)
+    except Exception:
+        plan = None
+    if plan is None:
+        plan = [{"name": n, "ok": True, "reason": ""} for n in names]
+
+    groups: dict = {}
+    order = []
+    claimed = []
+    for item in plan:
+        n = item["name"]
+        taken = _claim_package(os.path.join(inbox, n), work, n)
+        if taken is None:
+            continue
+        bundle = _peek_bundle(taken) or ("unreadable:" + n)
+        if bundle not in groups:
+            groups[bundle] = []
+            order.append(bundle)
+        groups[bundle].append((item, taken))
+        claimed.append(n)
+    if not claimed:
+        say("The inbox packages are already being processed by another run.")
+        return 0
+
+    results = []
+    results_lock = threading.Lock()
+
+    def run_group(bundle):
+        local = []
+        for item, src in groups[bundle]:
+            n = item["name"]
+            provider = str(item.get("provider") or "")
+            buf = io.StringIO()
+            ok = True
+            reason = ""
+            real_bundle = "" if bundle.startswith("unreadable:") else bundle
+            try:
+                if not item["ok"]:
+                    raise PackageError("Package %s was not accepted: %s" % (n, item["reason"]))
+                ns = argparse.Namespace(package=src, mock=args.mock, provider=provider, source="inbox")
+                token = _OUT.set(buf)
+                try:
+                    cmd_deliver(ns)
+                finally:
+                    _OUT.reset(token)
+                _move_aside(src, done, n)
+            except Exception as exc:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                ok = False
+                reason = str(exc) if isinstance(exc, ThreskorError) else "unexpected %s" % exc.__class__.__name__
+                buf.write("Package %s failed: %s\n" % (n, reason))
+                try:
+                    _move_aside(src, failed, n)
+                except OSError:
+                    pass
+            activity.record({
+                "package": n, "provider": provider, "bundle_id": real_bundle,
+                "result": "done" if ok else "failed", "reason": reason[:300], "mock": bool(args.mock),
+            })
+            local.append({"name": n, "bundle_id": real_bundle, "ok": ok, "output": buf.getvalue()})
+        with results_lock:
+            results.extend(local)
+
+    workers = max(1, min(workers, len(order)))
+    if workers == 1:
+        for bundle in order:
+            run_group(bundle)
+    else:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="threskor-inbox") as pool:
+            futures = [pool.submit(run_group, b) for b in order]
+            for f in futures:
+                f.result()
+
+    by_name = {r["name"]: r for r in results}
     failures = 0
-    for n in names:
-        src = os.path.join(inbox, n)
+    per_app: dict = {}
+    for n in claimed:
+        r = by_name.get(n)
+        if r is None:
+            continue
         say("Inbox package: %s" % n)
-        try:
-            cmd_deliver(argparse.Namespace(package=src, mock=args.mock))
-            shutil.move(src, os.path.join(done, n))
-        except ThreskorError as exc:
+        for line in r["output"].rstrip("\n").split("\n"):
+            if line:
+                say(line)
+        label = r["bundle_id"] or "unknown application"
+        per_app.setdefault(label, [0, 0])
+        if r["ok"]:
+            per_app[label][0] += 1
+        else:
             failures += 1
-            say("Package %s failed: %s" % (n, exc))
-            target = os.path.join(failed, n)
-            if os.path.exists(target):
-                target = target + "." + str(int(time.time()))
-            shutil.move(src, target)
-    say("Inbox processed: %d package(s), %d failed." % (len(names), failures))
+            per_app[label][1] += 1
+    say("Inbox processed: %d package(s), %d failed." % (len(claimed), failures))
+    for label in sorted(per_app):
+        ok_n, bad_n = per_app[label]
+        say("  %s: %d done, %d failed." % (label, ok_n, bad_n))
+    say("Applications handled: %d, workers used: %d." % (len(order), workers))
     return 0 if failures == 0 else 8
 
 
@@ -296,14 +523,16 @@ def cmd_canary(args) -> int:
     cfg = config_mod.load()
     guard_license(cfg)
     e = _entry(args)
+    app_cfg = _app_settings(cfg, e["bundle_id"])
     client = client_for(args, cfg)
     build = client.find_build(e["app_id"], e["version"], e["build"])
-    if not build:
-        raise StateError("The build is not processed yet.")
-    group = client.group_by_name(e["app_id"], cfg["canary_group"])
+    if not build or build.get("processing") != "VALID":
+        raise StateError("The build is not processed and valid yet.")
+    group = _require_safe_group(client.group_by_name(e["app_id"], app_cfg["canary_group"]), "canary")
+    registry.update(e["bundle_id"], e["build"], "processed", build_id=build["id"])
     client.add_build_to_group(group["id"], build["id"])
     registry.update(e["bundle_id"], e["build"], "canary", build_id=build["id"])
-    say("Build %s is in the canary group %s." % (e["build"], cfg["canary_group"]))
+    say("Build %s is in the canary group %s." % (e["build"], app_cfg["canary_group"]))
     return 0
 
 
@@ -326,14 +555,15 @@ def cmd_release(args) -> int:
     cfg = config_mod.load()
     guard_license(cfg)
     e = _entry(args)
+    app_cfg = _app_settings(cfg, e["bundle_id"])
     if e.get("state") != "canary_passed":
         raise StateError("Only a build that passed the canary smoke test can go to the fleet. Current state: %s" % e.get("state"))
     client = client_for(args, cfg)
-    fleet = client.group_by_name(e["app_id"], cfg["fleet_group"])
+    fleet = _require_safe_group(client.group_by_name(e["app_id"], app_cfg["fleet_group"]), "fleet")
     client.add_build_to_group(fleet["id"], e["build_id"])
     previous = registry.last_stable_before(e["bundle_id"], e["build"])
     registry.update(e["bundle_id"], e["build"], "fleet", note="released to fleet group")
-    say("Build %s is released to the internal fleet group %s." % (e["build"], cfg["fleet_group"]))
+    say("Build %s is released to the internal fleet group %s." % (e["build"], app_cfg["fleet_group"]))
     if previous:
         say("Previous stable build in the registry: %s" % previous["build"])
     say("Threskor never submits an app for App Store review. That decision stays with the person who publishes.")
@@ -344,22 +574,33 @@ def cmd_rollback(args) -> int:
     cfg = config_mod.load()
     guard_license(cfg)
     e = _entry(args)
+    app_cfg = _app_settings(cfg, e["bundle_id"])
+    state = e.get("state")
+    if state == "fleet":
+        raise StateError(
+            "Build %s is an active stable fleet build and cannot be expired by rollback." % e["build"]
+        )
+    if state not in ("canary", "canary_passed", "canary_failed"):
+        raise StateError(
+            "Build %s cannot be rolled back from state %s." % (e["build"], state)
+        )
     client = client_for(args, cfg)
     notes = []
     if e.get("build_id"):
-        for name in (cfg["canary_group"], cfg["fleet_group"]):
+        for name in (app_cfg["canary_group"], app_cfg["fleet_group"]):
             try:
                 g = client.group_by_name(e["app_id"], name)
                 client.remove_build_from_group(g["id"], e["build_id"])
             except ThreskorError as exc:
                 notes.append("could not remove from %s: %s" % (name, exc))
         client.expire_build(e["build_id"])
+        registry.update(e["bundle_id"], e["build"], "expired", note="defective build expired")
         notes.append("defective build expired")
     previous = registry.last_stable_before(e["bundle_id"], e["build"])
     if previous and previous.get("build_id"):
-        fleet = client.group_by_name(e["app_id"], cfg["fleet_group"])
+        fleet = _require_safe_group(client.group_by_name(e["app_id"], app_cfg["fleet_group"]), "fleet")
         client.add_build_to_group(fleet["id"], previous["build_id"])
-        notes.append("previous stable build %s distributed again to %s" % (previous["build"], cfg["fleet_group"]))
+        notes.append("previous stable build %s distributed again to %s" % (previous["build"], app_cfg["fleet_group"]))
     else:
         notes.append("no previous stable build is recorded; nothing was redistributed")
     registry.update(e["bundle_id"], e["build"], "rolled_back", note="; ".join(notes))
@@ -380,6 +621,106 @@ def cmd_status(args) -> int:
     for b in builds:
         say("%s  version %s  build %s  state %s%s" % (
             b.get("bundle_id"), b.get("version"), b.get("build"), b.get("state"), "  (mock)" if b.get("mock") else ""))
+    return 0
+
+
+def cmd_apps(args) -> int:
+    action = args.apps_action or "list"
+    if action == "list":
+        cfg = config_mod.load()
+        listed = config_mod.apps(cfg)
+        if cfg.get("app_id"):
+            say("Single application setting: app id %s" % cfg["app_id"])
+        if not listed:
+            say("No applications are in the list. The single application setting is used.")
+            return 0
+        for a in listed:
+            say("%s  app id %s  canary %s  fleet %s  platform %s%s" % (
+                a["bundle_id"], a["app_id"] or "(lookup by bundle id)",
+                a["canary_group"] or cfg["canary_group"], a["fleet_group"] or cfg["fleet_group"],
+                a["platform"] or cfg["platform"], ("  name " + a["name"]) if a["name"] else ""))
+        say("Applications in the list: %d" % len(listed))
+        return 0
+    bundle = (args.bundle_id or "").strip()
+    if not bundle:
+        raise ConfigError("Name the application with its bundle id.")
+    if action == "add":
+        entry = {"bundle_id": bundle, "app_id": args.app_id or "", "name": args.name or "",
+                 "canary_group": args.canary_group or "", "fleet_group": args.fleet_group or "",
+                 "platform": config_mod.validate_platform(args.platform) if args.platform else ""}
+
+        def change(cfg):
+            kept = [a for a in config_mod.apps(cfg) if a["bundle_id"] != bundle]
+            old = config_mod.find_app(cfg, bundle)
+            if old:
+                for k, v in entry.items():
+                    if not v and old.get(k):
+                        entry[k] = old[k]
+            kept.append(dict(entry))
+            cfg["apps"] = sorted(kept, key=lambda a: a["bundle_id"])
+
+        config_mod.update(change)
+        say("Application saved: %s" % bundle)
+        return 0
+    if action == "remove":
+        removed = []
+
+        def change(cfg):
+            before = config_mod.apps(cfg)
+            cfg["apps"] = [a for a in before if a["bundle_id"] != bundle]
+            removed.append(len(before) - len(cfg["apps"]))
+
+        config_mod.update(change)
+        if not removed or not removed[0]:
+            raise ConfigError("The application %s is not in the list." % bundle)
+        say("Application removed from the list: %s. Its recorded builds stay in the registry." % bundle)
+        return 0
+    raise ConfigError("Unknown apps action.")
+
+
+def cmd_monitor(args) -> int:
+    from . import monitor, monitor_strings
+
+    host = args.host or monitor.DEFAULT_HOST
+    if host not in monitor.LOOPBACK:
+        raise ConfigError("The monitor listens only on this computer (127.0.0.1, ::1 or localhost).")
+    lang = monitor_strings.choose_language(args.lang)
+    try:
+        return monitor.serve(host, args.port, lang, say)
+    except OSError as exc:
+        raise ConfigError("The monitor could not start on port %d: %s" % (args.port, exc.strerror or exc.__class__.__name__))
+
+
+def cmd_migrate(args) -> int:
+    from . import migrations
+
+    if args.status:
+        st = migrations.status()
+        say("Configuration schema: %s (current %s)" % (st["config_schema"] if st["config_schema"] is not None else "absent", st["config_target"]))
+        say("Registry schema: %s (current %s)" % (st["registry_schema"] if st["registry_schema"] is not None else "absent", st["registry_target"]))
+        say("Backups: %s" % (", ".join(st["backups"]) if st["backups"] else "none"))
+        return 0
+    out = migrations.migrate_all()
+    for r in out["results"]:
+        say("%s: %s%s" % (r["file"], r["status"], (" (backup " + r["backup"] + ")") if r.get("backup") else ""))
+    return 0
+
+
+def cmd_contract(args) -> int:
+    from . import contract
+
+    info = contract.contract_info()
+    if args.json:
+        say(json.dumps(info, indent=2, sort_keys=True))
+        return 0
+    say("Threskor %s" % info["program_version"])
+    say("Contract version: %s" % info["contract_version"])
+    say("Supported contract versions: %s" % ", ".join(info["supported_contract_versions"]))
+    say("Compatibility window: %s" % info["compatibility_window"])
+    local = info["local_data"]
+    say("Local data schemas: configuration %s, registry %s" % (
+        local["config_schema"] if local["config_schema"] is not None else "absent",
+        local["registry_schema"] if local["registry_schema"] is not None else "absent"))
     return 0
 
 
@@ -409,6 +750,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--offering-mode", choices=list(license_gate.MODES))
     c.add_argument("--commercial-license")
     c.add_argument("--non-interactive", action="store_true")
+    c.add_argument("--inbox-workers", type=int, help="how many applications the inbox processes at the same time")
     d = add("doctor", cmd_doctor, "check the installation", mock=True)
     d.add_argument("--check-apple", action="store_true", help="also test access to App Store Connect")
     add("license", cmd_license, "show the license decision")
@@ -421,6 +763,23 @@ def build_parser() -> argparse.ArgumentParser:
     dl = add("deliver", cmd_deliver, "verify, upload, wait, and quarantine in the canary group", mock=True)
     dl.add_argument("package")
     ib = add("inbox", cmd_inbox, "process every package that a bot left in the local inbox", mock=True)
+    ib.add_argument("--workers", type=int, help="how many applications to process at the same time")
+    ap = add("apps", cmd_apps, "list, add or remove applications served at the same time")
+    ap.add_argument("apps_action", nargs="?", choices=("list", "add", "remove"), default="list")
+    ap.add_argument("bundle_id", nargs="?")
+    ap.add_argument("--app-id")
+    ap.add_argument("--name")
+    ap.add_argument("--canary-group")
+    ap.add_argument("--fleet-group")
+    ap.add_argument("--platform")
+    mo = add("monitor", cmd_monitor, "open the local visual monitor for the human supervisor")
+    mo.add_argument("--port", type=int, default=8765)
+    mo.add_argument("--host", default="127.0.0.1")
+    mo.add_argument("--lang", help="language of the monitor texts, en or es")
+    mg = add("migrate", cmd_migrate, "migrate local data to the current schema, with a backup")
+    mg.add_argument("--status", action="store_true", help="only show the schema versions")
+    ct = add("contract", cmd_contract, "show the stable contract version for bots and applications")
+    ct.add_argument("--json", action="store_true")
     for name, func, help_text in (
         ("canary", cmd_canary, "assign a processed build to the canary group"),
         ("release", cmd_release, "release a build that passed the canary to the fleet group"),
@@ -442,6 +801,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command not in ("version", "privacy"):
+        try:
+            from . import migrations
+            if os.path.isdir(config_mod.home_dir()):
+                migrations.migrate_all()
+        except Exception:
+            pass
     try:
         return int(args.func(args) or 0)
     except ThreskorError as exc:

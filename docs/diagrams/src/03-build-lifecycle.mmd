@@ -1,27 +1,32 @@
 %%{init: {"theme":"base","fontFamily":"Arimo, Arial, Helvetica, sans-serif","themeVariables":{"fontFamily":"Arimo, Arial, Helvetica, sans-serif","fontSize":"14px","primaryColor":"#F3F4F6","primaryTextColor":"#111827","primaryBorderColor":"#374151","lineColor":"#4B5563","secondaryColor":"#EDE9FE","tertiaryColor":"#FFFFFF","clusterBkg":"#F9FAFB","clusterBorder":"#6B7280","edgeLabelBackground":"#FFFFFF","titleColor":"#111827"},"flowchart":{"nodeSpacing":28,"rankSpacing":44,"wrappingWidth":190,"padding":10}}}%%
 stateDiagram-v2
   accTitle: Threskor build lifecycle
-  accDescr: A build enters the registry as verified. It is uploaded, processed, and placed in the canary group. A passed smoke test allows release to the fleet. A failed smoke test or a crash leads to rollback. A build that fails processing is marked failed.
+  accDescr: A build enters the registry as verified. It is uploaded, processed, marked processed when valid, and placed in the internal canary group. A passed smoke test allows release to the fleet. A failed or rejected canary build is expired and rolled back while the previous stable fleet build stays protected. A build that fails processing is marked failed.
   state "Threskor: build lifecycle in the fleet registry" as L {
     Verified: Verified package
     Uploaded: Uploaded to App Store Connect
     Processing: Processing after upload
+    Processed: Valid build ready for canary
     Canary: Quarantined in canary group
     Passed: Canary smoke test passed
     FailedCanary: Canary smoke test failed
     Fleet: Released to fleet group
+    Expired: Defective build expired
     RolledBack: Rolled back
     Failed: Failed processing
     [*] --> Verified: package checked
     Verified --> Uploaded: upload accepted
     Uploaded --> Processing: processing starts
-    Processing --> Canary: processed and<br/>assigned to canary
+    Processing --> Processed: build state valid
     Processing --> Failed: processing<br/>fails
+    Processed --> Canary: assigned to canary
     Canary --> Passed: smoke test pass
     Canary --> FailedCanary: smoke test fail<br/>or crash
+    Canary --> Expired: rollback
     Passed --> Fleet: publisher releases
-    FailedCanary --> RolledBack: rollback
-    Fleet --> RolledBack: crash reported,<br/>rollback
+    Passed --> Expired: rollback
+    FailedCanary --> Expired: rollback
+    Expired --> RolledBack: previous fleet<br/>redistributed
     RolledBack --> [*]
     Failed --> [*]
   }
@@ -30,8 +35,8 @@ stateDiagram-v2
   classDef deny fill:#FEE2E2,stroke:#991B1B,stroke-width:2px,stroke-dasharray:5 4,color:#111827
   classDef store fill:#F3F4F6,stroke:#374151,stroke-width:1.5px,color:#111827
   classDef frame fill:#FFFFFF,stroke:#9CA3AF,color:#111827
-  class Verified,Uploaded,Processing store
+  class Verified,Uploaded,Processing,Processed store
   class Canary,Passed approve
   class Fleet app
-  class FailedCanary,RolledBack,Failed deny
+  class FailedCanary,Expired,RolledBack,Failed deny
   class L frame

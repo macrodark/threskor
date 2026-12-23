@@ -2,6 +2,24 @@
 import os
 import sys
 
+TARGET_PYTHON = (3, 15)
+MIN_PYTHON = (3, 10)
+
+if sys.version_info < MIN_PYTHON:
+    sys.stderr.write(
+        "Error: Threskor targets Python %d.%d (minimum Python %d.%d). Found Python %d.%d.%d.\n"
+        % (
+            TARGET_PYTHON[0],
+            TARGET_PYTHON[1],
+            MIN_PYTHON[0],
+            MIN_PYTHON[1],
+            sys.version_info[0],
+            sys.version_info[1],
+            sys.version_info[2],
+        )
+    )
+    sys.exit(1)
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from threskor.cli import main  # noqa: E402

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import socket
 import subprocess
 import sys
@@ -15,21 +16,50 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from threskor import jwt_es256, license_gate, package_check  # noqa: E402
+from threskor import apple, jwt_es256, license_gate, mock_apple, package_check, registry, transport  # noqa: E402
+from threskor.errors import AppleError  # noqa: E402
 
 CLI = os.path.join(ROOT, "bin", "threskor")
 
 
-def make_ipa(path, bundle="com.example.demo", version="1.0.0", build="1"):
-    info = {"CFBundleIdentifier": bundle, "CFBundleShortVersionString": version, "CFBundleVersion": build}
+def make_ipa(path, bundle="com.example.demo", version="1.0.0", build="1", sign_on_macos=True):
+    info = {
+        "CFBundleIdentifier": bundle,
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": build,
+        "CFBundleExecutable": "Demo",
+        "CFBundlePackageType": "APPL",
+    }
+    if sys.platform == "darwin" and sign_on_macos and package_check.find_codesign():
+        with tempfile.TemporaryDirectory(prefix="threskor-test-ipa-") as tmp:
+            app_dir = os.path.join(tmp, "Payload", "Demo.app")
+            os.makedirs(app_dir, exist_ok=True)
+            with open(os.path.join(app_dir, "Info.plist"), "wb") as fh:
+                fh.write(plistlib.dumps(info))
+            exe = os.path.join(app_dir, "Demo")
+            shutil.copyfile("/usr/bin/true", exe)
+            os.chmod(exe, 0o755)
+            subprocess.run(
+                [package_check.find_codesign(), "--force", "--sign", "-", app_dir],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with zipfile.ZipFile(path, "w") as zf:
+                for root_dir, _, files in os.walk(os.path.join(tmp, "Payload")):
+                    for fname in sorted(files):
+                        full = os.path.join(root_dir, fname)
+                        rel = os.path.relpath(full, tmp)
+                        zf.write(full, rel)
+        return
     with zipfile.ZipFile(path, "w") as zf:
         zf.writestr("Payload/Demo.app/Info.plist", plistlib.dumps(info))
         zf.writestr("Payload/Demo.app/Demo", b"binary")
 
 
-def make_package(folder, build="1", version="1.0.0"):
+def make_package(folder, build="1", version="1.0.0", sign_on_macos=True):
     os.makedirs(folder, exist_ok=True)
-    make_ipa(os.path.join(folder, "Demo.ipa"), version=version, build=build)
+    make_ipa(os.path.join(folder, "Demo.ipa"), version=version, build=build, sign_on_macos=sign_on_macos)
     with open(os.path.join(folder, "package.json"), "w") as fh:
         json.dump({"notes": "sample"}, fh)
     package_check.write_sums(folder)
@@ -76,6 +106,26 @@ class TestPackage(Base):
         info = package_check.verify(p)
         self.assertEqual(info["bundle_id"], "com.example.demo")
         self.assertEqual(info["build"], "1")
+        sig = info["code_signature"]
+        if sys.platform == "darwin":
+            self.assertTrue(sig["checked"])
+            self.assertTrue(sig["valid"])
+        else:
+            self.assertFalse(sig["checked"])
+            self.assertIsNone(sig["valid"])
+
+    def test_unsigned_ipa_behavior(self):
+        p = make_package(os.path.join(self.tmp.name, "pkg_unsigned"), sign_on_macos=False)
+        if sys.platform == "darwin":
+            with self.assertRaises(package_check.PackageError):
+                package_check.verify(p)
+        else:
+            info = package_check.verify(p)
+            self.assertEqual(info["code_signature"]["status"], "unverified_non_macos")
+            self.assertIsNone(info["code_signature"]["valid"])
+
+    def test_md5_removed(self):
+        self.assertFalse(hasattr(package_check, "md5_of"))
 
     def test_tampered_package(self):
         p = make_package(os.path.join(self.tmp.name, "pkg"))
@@ -96,7 +146,9 @@ class TestJwt(Base):
         key = os.path.join(self.tmp.name, "test_key.p8")
         pub = os.path.join(self.tmp.name, "test_pub.pem")
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key], check=True)
+        os.chmod(key, 0o600)
         subprocess.run(["openssl", "pkey", "-in", key, "-pubout", "-out", pub], check=True)
+        jwt_es256.check_key_file(key)
         token = jwt_es256.make_token(key, "TESTKEYID", "test-issuer", now=1_700_000_000)
         h, p, s = token.split(".")
         header = json.loads(base64.urlsafe_b64decode(h + "=="))
@@ -128,8 +180,17 @@ class TestJwt(Base):
         bad = os.path.join(self.tmp.name, "bad.p8")
         with open(bad, "w") as fh:
             fh.write("not a key")
+        os.chmod(bad, 0o600)
         with self.assertRaises(jwt_es256.ConfigError):
             jwt_es256.check_key_file(bad)
+
+    def test_world_readable_key_rejected(self):
+        key = os.path.join(self.tmp.name, "open_key.p8")
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key], check=True)
+        os.chmod(key, 0o644)
+        with self.assertRaises(jwt_es256.ConfigError) as ctx:
+            jwt_es256.check_key_file(key)
+        self.assertIn("600", str(ctx.exception))
 
 
 class TestLicense(Base):
@@ -141,8 +202,10 @@ class TestLicense(Base):
         os.environ["THRESKOR_HOME"] = self.home
         d = license_gate.evaluate({"offering_mode": "service_to_others"})
         self.assertFalse(d["allowed"])
-        with open(os.path.join(self.home, "license_events.log")) as fh:
+        log_path = os.path.join(self.home, "license_events.log")
+        with open(log_path) as fh:
             self.assertIn("BLOCKED", fh.read())
+        self.assertEqual(os.stat(log_path).st_mode & 0o777, 0o600)
 
     def test_service_with_unverifiable_license_blocked(self):
         lic = os.path.join(self.tmp.name, "lic.json")
@@ -183,11 +246,125 @@ class TestFlow(Base):
         r = self.run_cli("status")
         self.assertIn("build 1  state fleet", r.stdout)
         self.assertIn("build 2  state rolled_back", r.stdout)
-        with open(os.path.join(self.home, "mock_apple.json")) as fh:
+        mock_path = os.path.join(self.home, "mock_apple.json")
+        self.assertEqual(os.stat(mock_path).st_mode & 0o777, 0o600)
+        with open(mock_path) as fh:
             mock = json.load(fh)
         self.assertTrue(mock["builds"]["MOCKBUILD2"]["expired"])
         self.assertIn("MOCKBUILD1", mock["groups"]["G_FLEET"]["builds"])
         self.assertNotIn("MOCKBUILD2", mock["groups"]["G_FLEET"]["builds"])
+        with open(os.path.join(self.home, "registry.json")) as fh:
+            reg = json.load(fh)
+        b2 = [b for b in reg["builds"] if b["build"] == "2"][0]
+        hist_states = [h["state"] for h in b2["history"]]
+        self.assertIn("verified", hist_states)
+        self.assertIn("expired", hist_states)
+        self.assertEqual(hist_states[-1], "rolled_back")
+
+    def test_rollback_refuses_active_fleet_build(self):
+        p1 = make_package(os.path.join(self.tmp.name, "pkg1"), build="1")
+        self.run_cli("deliver", p1, "--mock")
+        self.run_cli("smoke", "com.example.demo", "1", "pass")
+        self.run_cli("release", "com.example.demo", "1", "--mock")
+        r = self.run_cli("rollback", "com.example.demo", "1", "--mock", expect=7)
+        self.assertIn("active stable fleet build", r.stderr)
+        with open(os.path.join(self.home, "mock_apple.json")) as fh:
+            mock = json.load(fh)
+        self.assertFalse(mock["builds"]["MOCKBUILD1"]["expired"])
+
+    def test_group_validation_rejects_external_auto_and_unknown(self):
+        p1 = make_package(os.path.join(self.tmp.name, "pkg1"), build="1")
+        self.run_cli("init")
+        mock_path = os.path.join(self.home, "mock_apple.json")
+        for bad_group, expected_text in (
+            ({"app": "MOCKAPP1", "name": "Canary", "internal": False, "auto": False, "builds": []}, "internal"),
+            ({"app": "MOCKAPP1", "name": "Canary", "internal": True, "auto": True, "builds": []}, "automatic distribution"),
+            ({"app": "MOCKAPP1", "name": "Canary", "internal": True, "auto": None, "builds": []}, "unknown"),
+        ):
+            data = {
+                "apps": {"com.example.demo": {"id": "MOCKAPP1", "name": "Demo"}},
+                "uploads": {},
+                "builds": {},
+                "groups": {
+                    "G_CANARY": bad_group,
+                    "G_FLEET": {"app": "MOCKAPP1", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+                },
+                "checks_before_processed": 1,
+            }
+            with open(mock_path, "w") as fh:
+                json.dump(data, fh)
+            r = self.run_cli("deliver", p1, "--mock", expect=6)
+            self.assertIn(expected_text, r.stderr.lower())
+
+    def test_non_valid_processing_not_assigned_to_canary(self):
+        p1 = make_package(os.path.join(self.tmp.name, "pkg1"), build="42")
+        self.run_cli("init")
+        mock_path = os.path.join(self.home, "mock_apple.json")
+        data = {
+            "apps": {"com.example.demo": {"id": "MOCKAPP1", "name": "Demo"}},
+            "uploads": {},
+            "builds": {
+                "MOCKBUILD42": {
+                    "app": "MOCKAPP1", "version": "1.0.0", "build": "42",
+                    "processing": "PROCESSING", "expired": False,
+                }
+            },
+            "groups": {
+                "G_CANARY": {"app": "MOCKAPP1", "name": "Canary", "internal": True, "auto": False, "builds": []},
+                "G_FLEET": {"app": "MOCKAPP1", "name": "Fleet", "internal": True, "auto": False, "builds": []},
+            },
+            "checks_before_processed": 1,
+        }
+        with open(mock_path, "w") as fh:
+            json.dump(data, fh)
+        r = self.run_cli("deliver", p1, "--mock", expect=0)
+        self.assertIn("not valid for distribution yet", r.stdout)
+        status = self.run_cli("status")
+        self.assertIn("build 42  state processing", status.stdout)
+        with open(mock_path) as fh:
+            mock = json.load(fh)
+        self.assertEqual(mock["groups"]["G_CANARY"]["builds"], [])
+
+    def test_find_build_uses_marketing_version(self):
+        os.environ["THRESKOR_HOME"] = self.home
+        client = mock_apple.MockAppleClient()
+        data = client._load()
+        data["builds"]["B_OLD"] = {"app": "MOCKAPP1", "version": "1.0.0", "build": "10", "processing": "VALID", "expired": False}
+        data["builds"]["B_NEW"] = {"app": "MOCKAPP1", "version": "2.0.0", "build": "10", "processing": "VALID", "expired": False}
+        client._save(data)
+        self.assertEqual(client.find_build("MOCKAPP1", "1.0.0", "10")["id"], "B_OLD")
+        self.assertEqual(client.find_build("MOCKAPP1", "2.0.0", "10")["id"], "B_NEW")
+        self.assertIsNone(client.find_build("MOCKAPP1", "3.0.0", "10"))
+
+        seen_paths = []
+
+        class FakeApple(apple.AppleClient):
+            def call(self, method, path, body=None):
+                seen_paths.append(path)
+                return {
+                    "data": [
+                        {
+                            "id": "B1",
+                            "attributes": {"version": "10", "processingState": "VALID", "expired": False},
+                            "relationships": {"preReleaseVersion": {"data": {"id": "PRV1"}}},
+                        },
+                        {
+                            "id": "B2",
+                            "attributes": {"version": "10", "processingState": "VALID", "expired": False},
+                            "relationships": {"preReleaseVersion": {"data": {"id": "PRV2"}}},
+                        },
+                    ],
+                    "included": [
+                        {"type": "preReleaseVersions", "id": "PRV1", "attributes": {"version": "1.0.0"}},
+                        {"type": "preReleaseVersions", "id": "PRV2", "attributes": {"version": "2.0.0"}},
+                    ],
+                }
+
+        fake = FakeApple("k", "kid", "iss")
+        found = fake.find_build("APP1", "2.0.0", "10")
+        self.assertEqual(found["id"], "B2")
+        self.assertIn("filter[preReleaseVersion.version]=2.0.0", seen_paths[0])
+        self.assertIn("include=preReleaseVersion", seen_paths[0])
 
     def test_duplicate_delivery_refused(self):
         p1 = make_package(os.path.join(self.tmp.name, "pkg1"), build="1")
@@ -213,17 +390,32 @@ class TestPrivacy(unittest.TestCase):
             with open(os.path.join(src, name)) as fh:
                 text = fh.read()
             for needle in ("urllib.request", "from urllib import", "http.client", "socket", "requests", "smtplib", "ftplib"):
+                if name == "monitor.py" and needle == "socket":
+                    # The visual monitor only listens on the loopback address of this computer.
+                    self.assertIn("DEFAULT_HOST = '127.0.0.1'".replace("'", chr(34)), text)
+                    self.assertIn("LOOPBACK = ('127.0.0.1', '::1', 'localhost')".replace("'", chr(34)), text)
+                    continue
                 self.assertNotIn(needle, text, msg="%s uses %s" % (name, needle))
 
-    def test_transport_allows_only_https_and_apple_api_host(self):
-        from threskor import transport
-        from threskor.errors import AppleError
+    def test_transport_allows_only_https_and_apple_hosts(self):
         with self.assertRaises(AppleError):
             transport.api_request("GET", "https://example.com/v1/apps", "t")
         with self.assertRaises(AppleError):
             transport.api_request("GET", "http://api.appstoreconnect.apple.com/v1/apps", "t")
         with self.assertRaises(AppleError):
-            transport.put_part("http://example.com/part", "PUT", [], b"")
+            transport.put_part("http://store-001.blobstore.apple.com/part", "PUT", [], b"")
+        for bad_upload_url in (
+            "https://example.com/part",
+            "https://apple.com.example.org/part",
+            "https://evil-apple.com/part",
+            "https://api.appstoreconnect.apple.com@example.com/part",
+            "https://user:pass@store-001.blobstore.apple.com/part",
+        ):
+            with self.assertRaises(AppleError, msg=bad_upload_url):
+                transport.put_part(bad_upload_url, "PUT", [], b"")
+        # Valid Apple upload hosts pass URL validation without making a network call.
+        transport._check_url("https://store-001.blobstore.apple.com/upload/part1", api_call=False)
+        transport._check_url("https://api.appstoreconnect.apple.com/v1/apps", api_call=True)
 
     def test_no_telemetry_words_as_endpoints(self):
         src = os.path.join(ROOT, "src")
@@ -263,6 +455,8 @@ class TestDependencies(unittest.TestCase):
     STDLIB_OK = {
         "argparse", "base64", "datetime", "getpass", "hashlib", "json", "os", "plistlib",
         "shutil", "subprocess", "ast", "sys", "time", "urllib", "zipfile", "socket", "tempfile", "unittest",
+        "contextlib", "threading", "concurrent", "fcntl", "errno", "msvcrt", "fnmatch", "html",
+        "http", "io", "copy", "contextvars", "tarfile", "test_threskor",
     }
 
     def test_only_standard_library_imports(self):
